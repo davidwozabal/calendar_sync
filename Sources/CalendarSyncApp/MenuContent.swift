@@ -1,0 +1,70 @@
+import SwiftUI
+import CalendarSyncCore
+
+struct MenuContent: View {
+    @EnvironmentObject private var coordinator: SyncCoordinator
+    @Environment(\.openSettings) private var openSettings
+
+    private static let relative: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        Group {
+            if coordinator.isSyncing {
+                Text("Syncing…")
+            } else if !coordinator.isReadyToSync {
+                Text("Setup required")
+            } else if let r = coordinator.lastReport {
+                Text("Last sync \(Self.relative.localizedString(for: r.started, relativeTo: Date()))")
+                Text(r.summaryLine).font(.caption)
+            } else if let last = coordinator.stateSummary.lastSuccess {
+                Text("Last successful sync \(Self.relative.localizedString(for: last, relativeTo: Date()))")
+            } else {
+                Text("No sync yet")
+            }
+            if let err = coordinator.lastError, !coordinator.isSyncing {
+                Text("⚠︎ \(err)").font(.caption).lineLimit(3)
+            }
+            if coordinator.config.autoSync, let next = coordinator.nextRunAt, !coordinator.isSyncing {
+                Text("Next sync \(Self.relative.localizedString(for: next, relativeTo: Date()))").font(.caption)
+            } else if !coordinator.config.autoSync {
+                Text("Automatic sync paused").font(.caption)
+            }
+        }
+
+        Divider()
+
+        Button("Sync Now") {
+            Task { await coordinator.syncNow() }
+        }
+        .disabled(coordinator.isSyncing || !coordinator.isReadyToSync)
+        .keyboardShortcut("s")
+
+        Button(coordinator.config.autoSync ? "Pause Automatic Sync" : "Resume Automatic Sync") {
+            coordinator.updateConfig { $0.autoSync.toggle() }
+            if coordinator.config.autoSync { coordinator.startScheduler(initialDelay: 2) } else { coordinator.stopScheduler() }
+        }
+
+        Divider()
+
+        Button("Settings…") {
+            NSApp.activate(ignoringOtherApps: true)
+            openSettings()
+        }
+        .keyboardShortcut(",")
+
+        Button("Show Log File") {
+            NSWorkspace.shared.activateFileViewerSelecting([coordinator.paths.logURL])
+        }
+
+        Divider()
+
+        Button("Quit CalendarSync") {
+            NSApp.terminate(nil)
+        }
+        .keyboardShortcut("q")
+    }
+}

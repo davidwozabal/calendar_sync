@@ -1,0 +1,173 @@
+import Foundation
+import CalendarSyncCore
+
+/// In-memory calendar used by the engine tests.
+class FakeProvider: CalendarProvider, @unchecked Sendable {
+    let side: Side
+    let displayName: String
+    private let lock = NSLock()
+    private var storage: [String: SyncEvent] = [:]
+    private var counter = 0
+    var calls: [String] = []
+    /// If set, applied to events on store (simulates server-side normalisation).
+    var mutateOnStore: ((SyncEvent) -> SyncEvent)?
+    var failNextCall: Error?
+    /// Armed after the next list call, so that the failure hits a write.
+    var failAfterListing: Error?
+    var clock: Date = Date(timeIntervalSince1970: 1_800_000_000)
+
+    init(side: Side, name: String) {
+        self.side = side
+        self.displayName = name
+    }
+
+    private func sync<T>(_ body: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        return try body()
+    }
+
+    // Test helpers -------------------------------------------------------
+
+    @discardableResult
+    func add(_ event: SyncEvent) -> SyncEvent {
+        try! sync {
+            var e = event
+            if e.id == nil { counter += 1; e.id = "\(side.rawValue)-\(counter)" }
+            if e.lastModified == nil { e.lastModified = clock }
+            storage[e.id!] = e
+            return e
+        }
+    }
+
+    func remove(_ id: String) {
+        try! sync { storage.removeValue(forKey: id) }
+    }
+
+    func event(_ id: String) -> SyncEvent? {
+        try! sync { storage[id] }
+    }
+
+    var all: [SyncEvent] {
+        try! sync { storage.values.sorted { ($0.id ?? "") < ($1.id ?? "") } }
+    }
+
+    var copies: [SyncEvent] { all.filter { $0.syncTag != nil } }
+    var origins: [SyncEvent] { all.filter { $0.syncTag == nil } }
+
+    /// Simulates a user edit: bumps lastModified.
+    func edit(_ id: String, _ change: (inout SyncEvent) -> Void) {
+        try! sync {
+            guard var e = storage[id] else { return }
+            change(&e)
+            clock = clock.addingTimeInterval(60)
+            e.lastModified = clock
+            storage[id] = e
+        }
+    }
+
+    private func checkFailure() throws {
+        if let f = failNextCall { failNextCall = nil; throw f }
+    }
+
+    // CalendarProvider ---------------------------------------------------
+
+    func listEvents(in window: DateInterval) async throws -> [SyncEvent] {
+        try sync {
+            calls.append("list")
+            try checkFailure()
+            if let f = failAfterListing { failNextCall = f; failAfterListing = nil }
+            return storage.values.filter { e in
+                !e.isCancelled && DateInterval(start: e.time.startInstant, end: max(e.time.endInstant, e.time.startInstant)).intersects(window)
+            }
+        }
+    }
+
+    func getEvent(id: String) async throws -> SyncEvent? {
+        try sync {
+            calls.append("get:\(id)")
+            try checkFailure()
+            return storage[id]
+        }
+    }
+
+    func createEvent(_ event: SyncEvent) async throws -> SyncEvent {
+        try sync {
+            calls.append("create:\(event.title)")
+            try checkFailure()
+            var e = mutateOnStore?(event) ?? event
+            counter += 1
+            e.id = "\(side.rawValue)-\(counter)"
+            clock = clock.addingTimeInterval(1)
+            e.lastModified = clock
+            storage[e.id!] = e
+            return e
+        }
+    }
+
+    var lastUpdateFields: Set<CopyField> = []
+
+    func updateEvent(id: String, with event: SyncEvent, fields: Set<CopyField>) async throws -> SyncEvent {
+        try sync {
+            calls.append("update:\(id)")
+            try checkFailure()
+            lastUpdateFields = fields
+            guard var existing = storage[id] else { throw ProviderError.notFound }
+            let incoming = mutateOnStore?(event) ?? event
+            if fields.contains(.title) { existing.title = incoming.title }
+            if fields.contains(.description) { existing.description = incoming.description }
+            if fields.contains(.location) { existing.location = incoming.location }
+            if fields.contains(.time) { existing.time = incoming.time }
+            if fields.contains(.availability) { existing.availability = incoming.availability }
+            if fields.contains(.sensitivity) { existing.sensitivity = incoming.sensitivity }
+            if fields.contains(.reminders) { existing.reminderMinutes = incoming.reminderMinutes }
+            if incoming.syncTag != nil { existing.syncTag = incoming.syncTag }
+            clock = clock.addingTimeInterval(1)
+            existing.lastModified = clock
+            storage[id] = existing
+            return existing
+        }
+    }
+
+    func deleteEvent(id: String) async throws {
+        try sync {
+            calls.append("delete:\(id)")
+            try checkFailure()
+            storage.removeValue(forKey: id)
+        }
+    }
+}
+
+final class NullLogger: SyncLogger, @unchecked Sendable {
+    var lines: [String] = []
+    func log(_ level: LogLevel, _ message: String) { lines.append("\(level.label) \(message)") }
+}
+
+/// Convenience fixture: two fake calendars, state kept in memory.
+final class Harness {
+    let a = FakeProvider(side: .a, name: "Exchange")
+    let b = FakeProvider(side: .b, name: "Google")
+    var state = SyncState()
+    var options = SyncOptions()
+    let logger = NullLogger()
+    let now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00Z
+    let tz = TimeZone(identifier: "Europe/Vienna")!
+    var persistCount = 0
+
+    func timed(dayOffset: Int, hour: Int, duration: TimeInterval = 3600) -> EventTime {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let day = cal.date(byAdding: .day, value: dayOffset, to: cal.startOfDay(for: now))!
+        let start = cal.date(bySettingHour: hour, minute: 0, second: 0, of: day)!
+        return .timed(start: start, end: start.addingTimeInterval(duration), timeZone: tz.identifier)
+    }
+
+    @discardableResult
+    func run() async -> SyncReport {
+        let engine = SyncEngine(providerA: a, providerB: b, options: options, state: state,
+                                persist: { [unowned self] s in self.persistCount += 1; self.state = s },
+                                logger: logger, now: now, timeZone: tz)
+        let report = await engine.run()
+        state = engine.state
+        return report
+    }
+}
