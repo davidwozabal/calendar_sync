@@ -53,13 +53,62 @@ uses (EWS) on 1 October 2026. The full survey with sources is in
 ## Build and install
 
 ```bash
-git clone <this repo> && cd calendar_sync
+git clone https://github.com/davidwozabal/calendar_sync.git && cd calendar_sync
 make install        # builds build/CalendarSync.app and copies it to /Applications
+open /Applications/CalendarSync.app
 ```
 
 Other targets: `make app` (build only), `make run`, `make test`, `make uninstall`.
 The app is signed with an ad-hoc signature; because it is built on your own machine,
 Gatekeeper does not quarantine it.
+
+On its first start macOS asks whether CalendarSync may access your calendars, and whether it may show
+notifications. Nothing is written to any calendar before your first **Sync Now**.
+
+### Updating
+
+```bash
+cd calendar_sync && git pull && make install
+open /Applications/CalendarSync.app
+```
+
+`make install` quits the running app first. Every build has a new signature, so macOS asks once more
+for calendar access, and nothing syncs until you allow it. Your settings and the records of what was
+copied stay where they are, in `~/Library/Application Support/CalendarSync/`.
+
+### One Mac only
+
+Run CalendarSync on one Mac at a time. Each Mac keeps its own records of which event is a copy of
+which, and two Macs syncing the same calendars would both act on every change.
+
+### Moving to another Mac
+
+The records and the settings do not move with you, because Apple Calendar numbers accounts, calendars
+and events differently on every Mac. The new Mac finds the existing copies by their time and title and
+takes them over. Do it in this order:
+
+1. On the old Mac, let a sync finish with no deleted event waiting for your check. CalendarSync may
+   keep running there until step 5.
+2. On the new Mac, add both accounts under System Settings, Internet Accounts, open Calendar and wait
+   until every event has loaded. If your organisation signs you in through its own network, connect
+   to its VPN before you add the work account; without it the sign-in window can wait forever.
+3. Install as above. In Settings choose the same calendars and directions as before, and make
+   **Content & Privacy** read the same for every direction, above all what a copy's title shows. Under
+   **Sync**, do not look further into the future than before, or the first sync adds copies for the
+   extra days.
+4. Press **Preview** on the Sync tab. It should say that copies were re-linked and updated, with
+   nothing created and nothing waiting for your check. If it wants to create copies of events that
+   already have one, a setting differs from the old Mac or a calendar has not finished loading. Do
+   not sync then; compare the settings and preview again.
+5. Quit CalendarSync on the old Mac and keep it from starting again (`make uninstall` removes it).
+   Then press **Sync Now** on the new Mac.
+
+The preview can also be written to a file that holds counts and times but no event titles, which is
+handy for asking someone else to look at it:
+
+```bash
+open -W -n /Applications/CalendarSync.app --args --dry-run ~/Desktop/calendarsync-preview.txt
+```
 
 ## First-time setup
 
@@ -115,8 +164,9 @@ Deletions: when one event of a pair is gone, the app looks it up directly, leave
 merely slid out of the window, and stops with a warning when most synced events vanish at once. If
 the event really was deleted, the other one stays and a line appears at the top of the Sync tab, while
 the menu bar icon shows a minus sign. There you choose per event: delete the other one too, or keep
-it. A kept event stays in its calendar for good and is no longer synced, also when all copies are
-removed later. Nothing happens to it before you choose, and a question disappears by itself if the
+it. Every such event also gets a notification of its own with the same two answers, once you have
+allowed notifications for CalendarSync; a switch in the same tab turns them off. A kept event stays in
+its calendar for good and is no longer synced, also when all copies are removed later. Nothing happens to it before you choose, and a question disappears by itself if the
 missing event comes back or the date has passed. A meeting with other people is never deleted, and
 an original that was only moved out of the synced days loses its copy without a question, because the
 copy returns when its date comes into range. Under **Settings, Sync, Conflicts and deletions** you can

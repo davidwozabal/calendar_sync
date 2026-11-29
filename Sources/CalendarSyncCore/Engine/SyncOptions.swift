@@ -75,6 +75,27 @@ public struct DirectionOptions: Hashable, Codable, Sendable {
     public var allowEditsOnCopy: Bool = true
 
     public init() {}
+
+    /// The settings in one line, for a report. A fixed or prefixed title is named by its kind only,
+    /// because the text itself is the user's.
+    public var settingsLine: String {
+        guard enabled else { return "off" }
+        let title: String
+        switch titleMode {
+        case .verbatim: title = "same as original"
+        case .fixed: title = "fixed text"
+        case .prefix: title = "original with prefix"
+        }
+        func on(_ flag: Bool) -> String { flag ? "on" : "off" }
+        var skips: [String] = []
+        if skipPrivate { skips.append("private") }
+        if skipFree { skips.append("free") }
+        if skipAllDay { skips.append("all-day") }
+        if skipDeclined { skips.append("declined") }
+        if skipTentative { skips.append("tentative") }
+        return "title \(title), description \(on(copyDescription)), location \(on(copyLocation)), edits back \(on(allowEditsOnCopy)), "
+            + "skips \(skips.isEmpty ? "nothing" : skips.joined(separator: " + "))" + (ignoreTitlePattern == nil ? "" : ", title filter set")
+    }
 }
 
 public struct SyncWindow: Hashable, Codable, Sendable {

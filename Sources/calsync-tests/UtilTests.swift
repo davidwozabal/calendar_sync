@@ -9,7 +9,73 @@ enum UtilTests {
         TestCase(name: "util: fingerprint ignores irrelevant differences", body: fingerprint),
         TestCase(name: "util: state store round trip and corruption handling", body: stateStore),
         TestCase(name: "util: sync window is day aligned", body: syncWindow),
+        TestCase(name: "util: a report line can be shown without its event title", body: reportWithoutTitles),
+        TestCase(name: "util: a direction's settings in one line, without the user's own texts", body: settingsLine),
     ]
+
+    static func reportWithoutTitles() async throws {
+        let create = "Create copy of \"Team meeting\" @ 2026-11-12T09:00:00Z [0A1B2C3D-4E5F-6071-8293-…] on Google (Base) (from Work calendar (Calendar))"
+        let masked = SyncReport.withoutTitle(create)
+        expect(masked.hasPrefix("Create copy of #"), masked)
+        expect(masked.hasSuffix(" @ 2026-11-12T09:00:00Z [0A1B2C3D-4E5F-6071-8293-…] on Google (Base) (from Work calendar (Calendar))"), masked)
+        expect(!masked.contains("Team meeting") && !masked.contains("\""), masked)
+        func code(_ line: String) -> String { String(line.drop { $0 != "#" }.prefix(7)) }
+        expectEqual(code(masked).count, 7)
+        // The same title gives the same code in every kind of line, another title another code.
+        let ask = SyncReport.withoutTitle("Ask before deleting \"Team meeting\" on Family (its original was deleted)")
+        expectEqual(ask, "Ask before deleting \(code(masked)) on Family (its original was deleted)")
+        expect(code(SyncReport.withoutTitle("Ask before deleting \"Team meetings\" on Family (its original was deleted)")) != code(masked))
+        // A title may hold quotes and the words that follow a title elsewhere.
+        let tricky = SyncReport.withoutTitle("Update copy of \"Call \"Bob\" @ noon on Monday\" @ 2026-11-12T09:00:00Z [X…] on Family (origin changed)")
+        expect(tricky.hasPrefix("Update copy of #") && tricky.hasSuffix(" @ 2026-11-12T09:00:00Z [X…] on Family (origin changed)"), tricky)
+        expect(!tricky.contains("Bob") && !tricky.contains("noon") && !tricky.contains("Monday"), tricky)
+        // A line that names no event stays as it is.
+        expectEqual(SyncReport.withoutTitle("Nothing to do"), "Nothing to do")
+
+        // The lines real runs write: created, updated, written back, asked about, deleted.
+        let h = Harness()
+        h.options.originDeletionPolicy = .ask
+        h.options.copyDeletionPolicy = .ask
+        let dentist = h.a.add(SyncEvent(title: "Dentist \"urgent\" @ noon", time: h.timed(dayOffset: 2, hour: 10)))
+        h.a.add(SyncEvent(title: "Private talk", time: h.timed(dayOffset: 3, hour: 14)))
+        var lines = await h.run().actions
+        h.a.edit(dentist.id!) { $0.time = h.timed(dayOffset: 2, hour: 11) }
+        lines += await h.run().actions
+        let talkCopy = h.b.copies.first { $0.title == "Private talk" }!
+        h.b.edit(talkCopy.id!) { $0.time = h.timed(dayOffset: 3, hour: 15) }
+        lines += await h.run().actions
+        h.a.remove(dentist.id!)
+        lines += await h.run().actions
+        let question = h.state.pendingDeletions.first
+        expect(question != nil, "the deleted original should wait for a decision: \(lines)")
+        if let question { lines += await h.resolve([question.id: .delete]).actions }
+        for kind in ["Create copy of", "Update copy of", "Write ", "Ask before deleting", "Deleted "] {
+            expect(lines.contains { $0.hasPrefix(kind) }, "no line starting with \(kind): \(lines)")
+        }
+        for line in lines {
+            let shown = SyncReport.withoutTitle(line)
+            expect(shown.contains("#"), shown)
+            for word in ["Dentist", "urgent", "noon", "Private", "talk", "\""] { expect(!shown.contains(word), shown) }
+        }
+    }
+
+    static func settingsLine() async throws {
+        var d = DirectionOptions()
+        expectEqual(d.settingsLine, "title same as original, description on, location on, edits back on, skips declined")
+        // A new installation hides private events at work behind a fixed text.
+        d = SyncOptions.recommended.bToA
+        expectEqual(d.settingsLine, "title fixed text, description off, location off, edits back on, skips free + declined")
+        expect(!d.settingsLine.contains("Busy"))
+        d.titleMode = .prefix("[Me] ")
+        d.ignoreTitlePattern = "secret"
+        d.skipDeclined = false
+        d.skipFree = false
+        d.allowEditsOnCopy = false
+        expectEqual(d.settingsLine, "title original with prefix, description off, location off, edits back off, skips nothing, title filter set")
+        expect(!d.settingsLine.contains("[Me]") && !d.settingsLine.contains("secret"))
+        d.enabled = false
+        expectEqual(d.settingsLine, "off")
+    }
 
     static func iso8601() async throws {
         expectEqual(ISO8601.parse("2026-11-04T07:00:00Z"), Date(timeIntervalSince1970: 1_793_775_600))

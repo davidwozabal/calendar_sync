@@ -200,8 +200,18 @@ enum Diagnostics {
                 coordinator.logger.printToStderr = false
                 await coordinator.refreshSignInStatus()
                 let config = coordinator.config
-                write("setup: work=\(config.microsoft.appleCalendarName ?? "?") main=\(config.google.appleCalendarName ?? "?") linked=\(config.linked.map { "\($0.appleCalendarName)[into work \($0.effectiveToWork.enabled ? "on" : "off"), out of work \($0.effectiveFromWork.enabled ? "on" : "off"), edits back \($0.effectiveToWork.allowEditsOnCopy ? "on" : "off")]" }.joined(separator: ", "))")
+                // The main calendar goes by its role: its name is often an e-mail address.
+                let mainName = config.google.appleCalendarName ?? ""
+                func clean(_ line: String) -> String { mainName.isEmpty ? line : line.replacingOccurrences(of: mainName, with: "main") }
+                write("setup: work=\(config.microsoft.appleCalendarName ?? "?") main=\(mainName.isEmpty ? "?" : "chosen") linked=\(config.linked.map { "\($0.appleCalendarName)[into work \($0.effectiveToWork.enabled ? "on" : "off"), out of work \($0.effectiveFromWork.enabled ? "on" : "off"), edits back \($0.effectiveToWork.allowEditsOnCopy ? "on" : "off")]" }.joined(separator: ", "))")
                 write("window: -\(config.sync.window.pastDays)/+\(config.sync.window.futureDays) days, first sync done: \(config.setupConfirmed)")
+                // What the copies show, per direction, so that two Macs can be compared line by line.
+                write("content: work to main: \(config.sync.aToB.settingsLine)")
+                write("content: main to work: \(config.sync.bToA.settingsLine)")
+                for row in config.linked {
+                    write("content: \(row.id) to work: \(row.effectiveToWork.settingsLine)")
+                    write("content: work to \(row.id): \(row.effectiveFromWork.settingsLine)")
+                }
                 guard let r = await coordinator.syncNow(dryRun: true) else {
                     write("could not run: \(coordinator.lastError ?? "unknown")")
                     return
@@ -209,17 +219,21 @@ enum Diagnostics {
                 write("listed: work=\(r.listedA) others=\(r.listedB)")
                 write("would create=\(r.created) update=\(r.updated) writeBack=\(r.backPropagated) delete=\(r.deleted) relink=\(r.orphansAdopted) removeOrphans=\(r.orphansDeleted) conflicts=\(r.conflicts) alreadyOnBoth=\(r.alreadyOnBoth) skipped=\(r.skipped) unchanged=\(r.unchanged) waitingForCheck=\(r.awaitingCheck) newlyAsked=\(r.checksAdded)")
                 write("deletions: original deleted=\(config.sync.originDeletionPolicy.rawValue) copy deleted=\(config.sync.copyDeletionPolicy.rawValue)")
-                for part in r.parts { write("  part: \(part)") }
+                for part in r.parts { write("  part: \(clean(part))") }
                 // Where each copy would go and where it comes from, read off the end of the action lines.
                 var routes: [String: Int] = [:]
                 for action in r.actions where action.hasPrefix("Create copy") {
                     if let marker = action.range(of: "…] on ", options: .backwards) { routes[String(action[marker.upperBound...]), default: 0] += 1 }
                 }
-                for (route, count) in routes.sorted(by: { $0.key < $1.key }) { write("  copies: \(count) on \(route)") }
+                for (route, count) in routes.sorted(by: { $0.key < $1.key }) { write("  copies: \(count) on \(clean(route))") }
                 write("already there: \(r.alreadyThereReasons.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))")
                 write("actions by kind: \(Dictionary(grouping: r.actions) { $0.split(separator: " ").prefix(2).joined(separator: " ") }.mapValues(\.count).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))")
                 write("fatal: \(r.fatalError ?? "none")")
-                for issue in r.issues { write("issue: \(issue.message)") }
+                for issue in r.issues { write("issue: \(clean(issue.message))") }
+                // Each change with a code in place of its title.
+                let changes = r.actions.filter { !$0.hasPrefix("Leave alone") }
+                for action in changes.prefix(400) { write("  change: \(clean(SyncReport.withoutTitle(action)))") }
+                if changes.count > 400 { write("  change: and \(changes.count - 400) more") }
             default:
                 break
             }

@@ -93,4 +93,15 @@ public struct SyncReport: Sendable, Codable {
         if let f = fatalError { return "Failed: \(f)" }
         return (dryRun ? "Dry run: " : "") + changeSummary + " (\(listedA) + \(listedB) events scanned)"
     }
+
+    /// An action line with its event title replaced by a short code, for a report that may be shown
+    /// to others. The same title always gives the same code, so two lines about one event can be
+    /// told from lines about another without showing what the event is.
+    public static func withoutTitle(_ action: String) -> String {
+        // Every line names one event, in quotes. A title may hold quotes itself, so everything
+        // from the first quote to the last one goes.
+        guard let first = action.firstIndex(of: "\""), let last = action.lastIndex(of: "\""), first < last else { return action }
+        let title = String(action[action.index(after: first)..<last])
+        return action[..<first] + "#" + Fingerprint.sha256(title).prefix(6) + action[action.index(after: last)...]
+    }
 }
