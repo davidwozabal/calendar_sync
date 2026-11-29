@@ -45,8 +45,10 @@ struct MenuBarLabel: View {
             }
         }
         .task {
-            // First run: bring the user straight to the setup. This lives in a view because
-            // `openSettings` is the only supported way to open the Settings window.
+            // `openSettings` is the only supported way to open the Settings window, and only a view
+            // can reach it. A notification needs it too.
+            DeletionNotifier.shared.openSettings = { openSettings() }
+            // First run: bring the user straight to the setup.
             guard !Self.firstRunHandled, !Diagnostics.isRequested else { return }
             Self.firstRunHandled = true
             let coordinator = AppDelegate.sharedCoordinator
@@ -67,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let coordinator = AppDelegate.sharedCoordinator
         if Diagnostics.handleLaunchArguments(coordinator: coordinator) { return }
         coordinator.logger.info("CalendarSync started (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"))")
+        DeletionNotifier.shared.start(coordinator: coordinator)
         coordinator.startScheduler()
     }
 

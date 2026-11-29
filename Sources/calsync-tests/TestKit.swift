@@ -54,7 +54,7 @@ struct TestCase {
 struct Runner {
     static func main() async {
         let filter = CommandLine.arguments.dropFirst().first
-        let all = SyncEngineTests.all + DeletionCheckTests.all + UtilTests.all + ProviderMappingTests.all + AuthTests.all + EventKitMappingTests.all
+        let all = SyncEngineTests.all + DeletionCheckTests.all + DeletionNoticeTests.all + UtilTests.all + ProviderMappingTests.all + AuthTests.all + EventKitMappingTests.all
         var passed = 0, failed = 0
         let started = Date()
         for test in all where filter == nil || test.name.localizedCaseInsensitiveContains(filter!) {

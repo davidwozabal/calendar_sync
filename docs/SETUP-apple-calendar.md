@@ -33,8 +33,9 @@ way to choose other calendars: once copies exist, the choice of calendars is loc
 - **Notes do not carry back,** because servers reformat notes on their own.
 - **Nothing is deleted without your say.** If you delete an event that has a copy, or the copy of an
   event, the other one stays where it is. The menu bar icon then shows a minus sign, and the Sync tab
-  lists the event with two buttons: delete the other one too, or keep it. A kept event stays in its
-  calendar and is no longer synced. A meeting with other people is never deleted.
+  lists the event with two buttons: delete the other one too, or keep it. If you allow notifications
+  for CalendarSync, every such event also gets a notification of its own with the same two answers. A
+  kept event stays in its calendar and is no longer synced. A meeting with other people is never deleted.
 - If asking is too much, **Settings, Sync, Conflicts and deletions** lets the app remove the copy of a
   deleted original by itself, and lets you choose what happens when a copy is deleted.
 - Automatic sync stops if it would create more than 30 copies at once, or write back more than 10 edited

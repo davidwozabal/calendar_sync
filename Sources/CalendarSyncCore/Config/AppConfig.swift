@@ -174,6 +174,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var logLevel: LogLevel = .info
     /// The first real sync writes many events, so it only ever starts from an explicit "Sync Now".
     public var setupConfirmed: Bool = false
+    /// Show every deletion that waits for a decision as a notification of its own, with the two
+    /// answers as its buttons. The questions stay in Settings either way.
+    public var notifyDeletions: Bool = true
 
     public init() {}
 
@@ -200,6 +203,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         autoSync = try c.decodeIfPresent(Bool.self, forKey: .autoSync) ?? autoSync
         logLevel = try c.decodeIfPresent(LogLevel.self, forKey: .logLevel) ?? logLevel
         setupConfirmed = try c.decodeIfPresent(Bool.self, forKey: .setupConfirmed) ?? setupConfirmed
+        notifyDeletions = try c.decodeIfPresent(Bool.self, forKey: .notifyDeletions) ?? notifyDeletions
     }
 
     public var interval: TimeInterval { TimeInterval(max(1, intervalMinutes) * 60) }

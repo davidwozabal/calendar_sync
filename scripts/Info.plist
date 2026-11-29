@@ -40,6 +40,8 @@
     <string>CalendarSync reads the two calendars you choose and writes copies of events between them. Your events stay on this Mac and in your own calendar accounts.</string>
     <key>NSCalendarsUsageDescription</key>
     <string>CalendarSync reads the two calendars you choose and writes copies of events between them. Your events stay on this Mac and in your own calendar accounts.</string>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>alert</string>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License</string>
 </dict>

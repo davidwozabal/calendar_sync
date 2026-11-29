@@ -34,6 +34,8 @@ public final class SyncCoordinator: ObservableObject {
     /// Names the pair of the work calendar and the main Google calendar where pairs are listed by id.
     /// Every other pair goes by the id of its linked calendar.
     public nonisolated static let mainPairId = "main"
+    /// What a decision or a removal answers while a sync is running.
+    public nonisolated static let busyMessage = "A sync is running. Try again in a moment."
 
     @Published public private(set) var config: AppConfig
     @Published public private(set) var isSyncing = false
@@ -394,7 +396,7 @@ public final class SyncCoordinator: ObservableObject {
     /// failed, in which case the calendar stays linked.
     public func removeLinkedCalendar(_ id: String) async -> String? {
         guard let row = config.linked.first(where: { $0.id == id }) else { return nil }
-        guard !isSyncing else { return "A sync is running. Try again in a moment." }
+        guard !isSyncing else { return Self.busyMessage }
         isSyncing = true
         defer { isSyncing = false }
         let state = (try? stateStore(forLinked: id).load()) ?? SyncState()
@@ -449,7 +451,7 @@ public final class SyncCoordinator: ObservableObject {
     /// The same decision for several waiting deletions.
     public func decide(_ checks: [DeletionCheck], _ decision: DeletionDecision) async -> String? {
         guard !isDemo, !checks.isEmpty else { return nil }
-        guard !isSyncing else { return "A sync is running. Try again in a moment." }
+        guard !isSyncing else { return Self.busyMessage }
         isSyncing = true
         defer { finishRun() }
         var problem: String?

@@ -430,42 +430,17 @@ struct DeletionCheckRow: View {
     let disabled: Bool
     let decide: (DeletionDecision) -> Void
 
-    /// The event that is still there is a copy, because its original is the one that went.
-    private var remainingIsCopy: Bool { check.entry.kind == .originalGone }
-
-    private var explanation: String {
-        if !check.entry.paired {
-            return "This copy in \(check.remainingCalendar) has no original in \(check.deletedCalendar) any more."
-        }
-        if remainingIsCopy {
-            return "The original in \(check.deletedCalendar) was deleted. Its copy in \(check.remainingCalendar) is still there."
-        }
-        return "The copy in \(check.deletedCalendar) was deleted. The original in \(check.remainingCalendar) is still there."
-            + (check.entry.repeats ? " It repeats, and deleting removes this date only." : "")
-    }
-
-    static func when(_ time: EventTime, timeZone: TimeZone = .current) -> String {
-        let day = Date.FormatStyle(timeZone: timeZone).weekday(.abbreviated).day().month(.abbreviated)
-        let clock = Date.FormatStyle(timeZone: timeZone).hour().minute()
-        switch time {
-        case .allDay(let start, _):
-            return start.startDate(in: timeZone).formatted(day) + ", all day"
-        case .timed(let start, let end, _):
-            return start.formatted(day) + ", " + start.formatted(clock) + " – " + end.formatted(clock)
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
-                Text(check.entry.title.isEmpty ? "(No title)" : check.entry.title).fontWeight(.semibold).lineLimit(2)
+                Text(check.shownTitle).fontWeight(.semibold).lineLimit(2)
                 Spacer()
-                Text(Self.when(check.entry.time)).foregroundStyle(.secondary)
+                Text(DeletionCheck.when(check.entry.time)).foregroundStyle(.secondary)
             }
-            Text(explanation).font(.caption).foregroundStyle(.secondary)
+            Text(check.explanation).font(.caption).foregroundStyle(.secondary)
             HStack {
-                Button(remainingIsCopy ? "Delete the Copy" : "Delete the Original", role: .destructive) { decide(.delete) }
-                Button(remainingIsCopy ? "Keep the Copy" : "Keep the Original") { decide(.keep) }
+                Button(check.label(for: .delete), role: .destructive) { decide(.delete) }
+                Button(check.label(for: .keep)) { decide(.keep) }
                 Spacer()
             }
             .disabled(disabled)
@@ -480,6 +455,7 @@ struct SyncTab: View {
     @State private var previewing = false
     @State private var checkError: String?
     @State private var confirmingAllCopies = false
+    @ObservedObject private var notifier = DeletionNotifier.shared
 
     private let intervals = [1, 2, 5, 10, 15, 30, 60]
 
@@ -556,6 +532,14 @@ struct SyncTab: View {
                 }
                 Text("With Ask me, the other event stays where it is, and the question appears at the top of this tab. A meeting with other people is never deleted.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Show a notification for every deleted event", isOn: coordinator.binding(\.notifyDeletions))
+                if coordinator.config.notifyDeletions, notifier.permission == .denied {
+                    Text("macOS does not let CalendarSync show notifications. Allow them under System Settings, Notifications, CalendarSync.")
+                        .font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text("Each deleted event gets a notification of its own with the same two answers. Its question stays at the top of this tab until it is answered.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Double-check before deleting a copy (recommended)", isOn: coordinator.binding(\.sync.verifyDeletions))
                 Toggle("Remove stray copies whose original no longer exists", isOn: coordinator.binding(\.sync.cleanUpOrphans))
                 Toggle("Allow mass deletion (disables the safety stop)", isOn: coordinator.binding(\.sync.allowMassDeletion))
@@ -612,6 +596,8 @@ struct SyncTab: View {
             }
         }
         .formStyle(.grouped)
+        // The permission may have been changed in System Settings since the tab was last shown.
+        .task { await notifier.refreshPermission() }
     }
 }
 
