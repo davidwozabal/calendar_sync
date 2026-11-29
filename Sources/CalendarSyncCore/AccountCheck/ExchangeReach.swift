@@ -212,12 +212,22 @@ public enum ExchangeLogReader {
                     continuation.resume(throwing: ExchangeLogError.tookTooLong)
                 } else if process.terminationStatus != 0 {
                     let first = errorText.value.split(whereSeparator: \.isNewline).first.map(String.init) ?? "exit status \(process.terminationStatus)"
-                    continuation.resume(throwing: ExchangeLogError.couldNotRun("the system log could not be read (\(first))"))
+                    continuation.resume(throwing: ExchangeLogError.couldNotRun(describeFailure(first)))
                 } else {
                     continuation.resume(returning: String(data: data, encoding: .utf8) ?? "")
                 }
             }
         }
+    }
+
+    /// What the `log` tool said when it refused, with the usual reason added. It takes the rights
+    /// of an administrator to read the system log, and the tool says so in more than one way.
+    public static func describeFailure(_ line: String) -> String {
+        let lower = line.lowercased()
+        if lower.contains("operation not permitted") || lower.contains("must be admin") {
+            return "the system log could not be read, which takes the rights of an administrator on this Mac (\(line))"
+        }
+        return "the system log could not be read (\(line))"
     }
 
     private final class Expired: @unchecked Sendable {

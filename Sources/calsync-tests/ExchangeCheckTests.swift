@@ -1,4 +1,5 @@
 import Foundation
+import EventKit
 import CalendarSyncCore
 
 /// The check that macOS reaches Exchange before the app writes into an Exchange calendar, and what
@@ -20,7 +21,98 @@ enum ExchangeCheckTests {
         TestCase(name: "exchange: a sync waits while Exchange cannot be reached, and goes on after", body: coordinatorHolds),
         TestCase(name: "exchange: copies written as the account drops out are made again later", body: coordinatorRace),
         TestCase(name: "exchange: answers and removals wait too, and the check can be switched off", body: coordinatorOtherWrites),
+        TestCase(name: "exchange: a refused log names the usual reason", body: logRefusal),
+        TestCase(name: "marks: what Apple Calendar keeps under other names is read without assuming it is there", body: namedValues),
+        TestCase(name: "marks: reading them from a new event that is not saved does no harm", body: marksOfNewEvent),
     ]
+
+    private static func logRefusal() async throws {
+        // What the tool says to an account that is not an administrator's, on different versions of macOS.
+        let refused = ExchangeLogReader.describeFailure("log: Could not open local log store: Operation not permitted")
+        expectEqual(refused, "the system log could not be read, which takes the rights of an administrator on this Mac (log: Could not open local log store: Operation not permitted)")
+        expect(ExchangeLogReader.describeFailure("log: Must be admin to run 'show' command").contains("rights of an administrator"))
+        expectEqual(ExchangeLogReader.describeFailure("exit status 64"), "the system log could not be read (exit status 64)")
+        // As the Sync tab then words it.
+        let hold = ExchangeGate.holdMessage(for: .unknown(refused)) ?? ""
+        expect(hold.hasPrefix("Could not tell whether macOS reaches Exchange, so nothing was synced: the system log could not be read, which takes the rights of an administrator"), hold)
+    }
+
+    /// Stands in for an object of Apple Calendar with a few of its names.
+    private final class Marked: NSObject {
+        @objc var externalID: String? = "AAMkAD"
+        @objc var externalModificationTag: String?
+        @objc var syncError: Int = 0
+        @objc var isNewItemThatFailedToPut: Bool = true
+        @objc var lastSyncEndDate: Date? = Date(timeIntervalSince1970: 1_800_000_000)
+        @objc var sourceError: NSError? = NSError(domain: "Sample", code: 7)
+        @objc var lastSyncErrorUserInfo: NSDictionary? = ["b": 1, "a": 2]
+        @objc var syncToken: Data? = Data([1, 2, 3])
+        @objc var odd: NSObject? = NSObject()
+        /// Not values: one does something and answers nothing, one takes the place of a plain name.
+        var acted = false
+        @objc func syncNow() { acted = true }
+        @objc var plain: String? = "plain"
+        @objc func getPlain() -> String? { acted = true; return "another" }
+    }
+
+    private static func namedValues() async throws {
+        let object = Marked()
+        expectEqual(NamedValue.read("externalID", from: object), .text("AAMkAD"))
+        expectEqual(NamedValue.read("externalModificationTag", from: object), .empty)
+        expectEqual(NamedValue.read("syncError", from: object), .number(0))
+        expectEqual(NamedValue.read("isNewItemThatFailedToPut", from: object), .number(1))
+        expectEqual(NamedValue.read("lastSyncEndDate", from: object), .date(Date(timeIntervalSince1970: 1_800_000_000)))
+        expectEqual(NamedValue.read("sourceError", from: object), .error(domain: "Sample", code: 7))
+        expectEqual(NamedValue.read("lastSyncErrorUserInfo", from: object), .keys(["a", "b"]))
+        expectEqual(NamedValue.read("syncToken", from: object), .bytes(3))
+        expectEqual(NamedValue.read("odd", from: object), .other("NSObject"))
+        // A name this version of macOS does not have is no error, and no answer either.
+        expectEqual(NamedValue.read("modifiedProperties", from: object), .notOffered)
+        expectEqual(NamedValue.notOffered.isPresent, nil)
+        expectEqual(NamedValue.empty.isPresent, false)
+        expectEqual(NamedValue.text("x").isPresent, true)
+        // What goes into a report: the kind and the size, never the value.
+        expectEqual(NamedValue.text("AAMkAD").summary, "text of 6")
+        expectEqual(NamedValue.error(domain: "Sample", code: 7).summary, "error Sample 7")
+        expectEqual(NamedValue.keys(["a", "b"]).summary, "keys a+b")
+        expectEqual(ServerMarks.read(from: object).summary, "server id text of 6, change tag none, sync error 0, failed to put 1, changed fields not offered")
+        // A look must never set something off: what answers nothing is not called, and neither is a
+        // name that reading by name would swap for another method.
+        expectEqual(NamedValue.read("syncNow", from: object), .notPlain)
+        expectEqual(NamedValue.read("plain", from: object), .notPlain)
+        expect(!object.acted, "a look called something that is not a plain value")
+        expectEqual(NamedValue.notPlain.summary, "a not a plain value")
+        // The list of names for a report takes names only, and calls nothing either.
+        expectEqual(EventKitDiagnostics.offeredNames(of: object),
+                    ["externalID", "externalModificationTag", "isNewItemThatFailedToPut", "lastSyncEndDate", "lastSyncErrorUserInfo", "syncError", "syncNow", "syncToken"])
+        expect(!object.acted, "listing the names called something")
+        object.externalID = ""
+        expectEqual(NamedValue.read("externalID", from: object), .empty, "an empty text is nothing")
+        object.syncToken = Data()
+        expectEqual(NamedValue.read("syncToken", from: object), .empty)
+    }
+
+    private static func marksOfNewEvent() async throws {
+        // An event that exists in memory only. No calendar is read for this, and none is asked for.
+        let store = EKEventStore()
+        let event = EKEvent(eventStore: store)
+        let marks = ServerMarks.read(from: event)
+        expect(marks.serverId.isPresent != true, "an event that was never saved cannot have the server's id: \(marks.summary)")
+        expect(marks.changeTag.isPresent != true, marks.summary)
+        // The names read from an account and a calendar must not trip over a calendar either.
+        let calendar = EKCalendar(for: .event, eventStore: store)
+        for name in EventKitDiagnostics.calendarNames + EventKitDiagnostics.sourceNames { _ = NamedValue.read(name, from: calendar).summary }
+        // The line for the log and the report, with the public ids by length and a short print.
+        let line = ServerMarks.line(for: event)
+        expect(line.hasPrefix("public id ") && line.contains(", event id ") && line.hasSuffix(marks.summary), line)
+        _ = EventKitDiagnostics.offeredNames(of: event)
+        _ = EventKitDiagnostics.offeredNames(of: calendar)
+        // An account that exists in memory only stands in for a real one here.
+        let source = (EKSource.self as NSObject.Type).init()
+        for name in EventKitDiagnostics.sourceNames { expect(NamedValue.read(name, from: source) != .notPlain, "\(name) of an account is not a plain value on this macOS") }
+        _ = EventKitDiagnostics.offeredNames(of: source)
+        for name in EventKitDiagnostics.moreEventNames { expect(NamedValue.read(name, from: event) != .notPlain, "\(name) of an event is not a plain value on this macOS") }
+    }
 
     // MARK: - Reading the log
 

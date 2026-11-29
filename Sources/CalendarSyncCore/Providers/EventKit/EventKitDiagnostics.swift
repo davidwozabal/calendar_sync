@@ -9,7 +9,7 @@ public enum EventKitDiagnostics {
         return String(Fingerprint.sha256(s).prefix(8))
     }
 
-    private static func sourceType(_ t: EKSourceType) -> String {
+    static func sourceType(_ t: EKSourceType) -> String {
         switch t {
         case .local: return "local"
         case .exchange: return "exchange"

@@ -11,12 +11,15 @@ import CalendarSyncCore
 ///     open -n CalendarSync.app --args --mirror-test <calendarId> <minutes> <report>
 ///     open -n CalendarSync.app --args --dry-run <report>
 ///     open -n CalendarSync.app --args --exchange-check <report>
+///     open -n CalendarSync.app --args --marks <report>
 ///     open -n CalendarSync.app --args --snapshot <tab> <png> <report>
 ///     open -n CalendarSync.app --args --snapshot-demo <tab> <png> <report>
 ///
 /// The report ends with the line "DONE". It holds no event titles or notes. `--dry-run` previews the
 /// saved setup like the Preview button does. `--exchange-check` says whether macOS reaches Exchange,
-/// the way the app looks before a sync; it changes nothing and never asks for calendar access. `--snapshot` draws one Settings tab (calendars, privacy,
+/// the way the app looks before a sync; it changes nothing and never asks for calendar access.
+/// `--marks` lists what Apple Calendar notes about the standing of the synced calendars and their
+/// events with their servers, which is read-only as well. `--snapshot` draws one Settings tab (calendars, privacy,
 /// privacy-linked, sync or advanced) or the menu into a picture, which checks the layout on a Mac
 /// where the screen cannot be captured. `--snapshot-demo` does so with made-up calendars and settings
 /// in a temporary folder, and needs no access to the real ones; add `--no-checks` before the tab to
@@ -28,7 +31,7 @@ enum Diagnostics {
         func log(_ level: LogLevel, _ message: String) {}
     }
 
-    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--snapshot", "--snapshot-demo"]
+    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--marks", "--snapshot", "--snapshot-demo"]
 
     /// What the Exchange service of macOS noted lately and what the app makes of it; see
     /// `ExchangeReach`. With calendar access, macOS is first asked to contact its servers, as before
@@ -72,6 +75,16 @@ enum Diagnostics {
             lines.append("  \(ISO8601.string(entry.time)) \(entry.outcome.rawValue)\(entry.account.flatMap { numbers[$0] }.map { " account \($0)" } ?? "")")
         }
         return lines
+    }
+
+    /// The lines of the app's log about the standing of new copies with Exchange, and no others. A
+    /// line counts only if its message begins that way, after the time and the level, so that a
+    /// line which merely quotes these words, in a title for instance, is left out.
+    static func markLines(in log: String) -> [String] {
+        log.split(whereSeparator: \.isNewline).filter { line in
+            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+            return parts.count == 3 && parts[2].hasPrefix("Exchange mark ")
+        }.map(String.init)
     }
 
     /// A coordinator over made-up calendars, with settings and state in a temporary folder.
@@ -249,6 +262,25 @@ enum Diagnostics {
                 } catch {
                     write("compare failed: \(error.localizedDescription)")
                 }
+            case "--marks":
+                let config = coordinator.config
+                var calendars: [(role: String, id: String)] = []
+                if let id = config.microsoft.appleCalendarId { calendars.append(("work", id)) }
+                if let id = config.google.appleCalendarId { calendars.append(("main", id)) }
+                calendars += config.linked.map { ($0.id, $0.appleCalendarId) }
+                do {
+                    let window = config.sync.window.interval(now: Date(), timeZone: .current)
+                    for line in try await EventKitDiagnostics.marks(store: coordinator.eventStore, calendars: calendars, window: window) { write(line) }
+                } catch {
+                    write("marks failed: \(error.localizedDescription)")
+                }
+                // What the app itself logged about the copies it wrote into an Exchange calendar.
+                // Only these lines are taken from the log, and they hold no titles.
+                let logged = markLines(in: (try? String(contentsOf: coordinator.paths.logURL, encoding: .utf8)) ?? "")
+                write("")
+                write("log level: \(config.logLevel.label)")
+                write("lines logged about new copies in an Exchange calendar: \(logged.count)")
+                for line in logged.suffix(200) { write("  \(line)") }
             case "--live-test":
                 guard rest.count >= 2 else { write("usage: --live-test <calendarId> <report>"); return }
                 await EventKitDiagnostics.liveTest(store: coordinator.eventStore, calendarId: rest[0]) { write($0) }

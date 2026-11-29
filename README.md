@@ -229,6 +229,10 @@ event titles:
 open -W -n /Applications/CalendarSync.app --args --exchange-check ~/Desktop/calendarsync-exchange.txt
 ```
 
+With `--marks` in place of `--exchange-check` the file lists what Apple Calendar itself notes about the
+standing of the synced calendars and their events with their servers, and what the app logged about
+the copies it wrote into an Exchange calendar. That only reads as well, and needs no administrator.
+
 ## Limitations and known issues
 
 - **The Apple Calendar connection depends on EWS** until Apple ships Microsoft Graph support. See the
