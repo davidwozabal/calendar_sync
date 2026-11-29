@@ -35,12 +35,14 @@ For a personal outlook.com calendar, register in the personal tenant and use ten
    needs because it listens on a random port during sign-in).
 5. Click **Register**. Copy the **Application (client) ID** and the **Directory (tenant)
    ID** from the Overview page.
-6. **Authentication** → *Advanced settings* → **Allow public client flows: Yes** → Save.
-7. **API permissions** → *Add a permission* → *Microsoft Graph* → *Delegated* → add
-   `Calendars.ReadWrite`, `User.Read`, `offline_access` (and `openid`, `profile`). Remove
-   nothing else is needed; no application permissions, no client secret.
-8. If the page shows **Grant admin consent for <tenant>** and you are allowed to click
+6. **API permissions** → *Add a permission* → *Microsoft Graph* → *Delegated* → add
+   `Calendars.ReadWrite`, `User.Read`, `offline_access` (and `openid`, `profile`).
+   No application permissions and no client secret are needed.
+7. If the page shows **Grant admin consent for <tenant>** and you are allowed to click
    it, do so. Otherwise see "Need admin approval" below.
+
+*Allow public client flows* can stay off, because the app only uses the authorization code
+flow with PKCE. Turn it on only if sign-in fails with error `AADSTS7000218`.
 
 ## In CalendarSync
 
@@ -64,6 +66,24 @@ registered inside the tenant. If you see this screen:
   re-register it inside the work tenant first.
 - Alternatively, an administrator can register the app themselves and give you the
   client ID.
+
+## Blocked by your organisation's security rules
+
+Organisations can restrict access with Conditional Access rules. These are separate from
+consent and no setting in this app or in the registration can change them. A strict tenant
+can show any of the following on a Mac that is not enrolled in device management:
+
+| What you see | What it means |
+|---|---|
+| `"errorCode":"401"`, "Error loading your content" on entra.microsoft.com | Your account may not view the admin center, so you cannot create the registration there. |
+| "Set up your device to get access" | The rule requires a managed device. *Continue* leads towards enrolling your Mac in the organisation's device management, which gives its IT administrative influence over the Mac. That is your decision, and it does not create a registration. |
+| "You cannot access this right now" | A rule refused this combination of app, device or location, even though your sign-in succeeded. *More details* shows a correlation ID that IT can look up. |
+| "Authentication could not be completed" on `http://localhost:…` | Only the Azure CLI's generic reply after one of the screens above. It is not a separate problem. |
+
+The Azure CLI can create a registration when only the portal is restricted, but it is subject
+to the same rules, and many organisations restrict it specifically. Please do not try to route
+around such a rule, for example by signing in on a managed computer and using the token on
+another device.
 
 ## Scopes the app requests
 

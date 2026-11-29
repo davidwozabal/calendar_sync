@@ -17,7 +17,7 @@ public final class GoogleAccount: @unchecked Sendable {
     /// The primary calendar's id is the account's e-mail address, which avoids needing a
     /// separate userinfo scope.
     public func me() async throws -> AccountInfo {
-        let r = try await http.get(Self.baseURL.appendingPathComponent("calendars/primary"))
+        let r = try await http.get(Self.baseURL.appendingPathComponent("users/me/calendarList/primary"))
         let id = r.json["id"].string ?? ""
         return AccountInfo(displayName: r.json["summary"].string ?? id, email: id)
     }

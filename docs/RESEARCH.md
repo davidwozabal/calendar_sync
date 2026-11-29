@@ -48,6 +48,25 @@ Reclaim Lite (cloud), keeper.sh self-hosted (a server, not a Mac app).
   for new Entra tenants excludes the `Calendars.*` delegated permissions, so users often
   see "Need admin approval" even for an app registered in their own tenant. Nothing a
   client can do avoids that; the setup guide explains what to ask an admin for.
+- **Conditional Access can close the Graph route entirely.** In one university tenant the
+  Entra admin center returned 401, and Azure CLI sign-in from an unenrolled Mac ended in "Set up your
+  device to get access" or "You cannot access this right now". Scripting the local Outlook
+  is no fallback on the Mac: Microsoft dropped AppleScript for new Outlook in August 2026
+  ("We have decided not to move forward with this feature", quoted by
+  [Michael Tsai](https://mjtsai.com/blog/2026/08/20/the-end-of-ews-in-mail-and-applescript-in-outlook/)),
+  and [legacy Outlook stops working with Exchange Online](https://support.microsoft.com/outlook/end-of-support-for-legacy-outlook-for-mac)
+  from October 2026. A live test against Outlook 16.114.4 on 5 November 2026 confirmed it:
+  AppleScript listed zero Exchange accounts and only a frozen local store whose newest
+  modification was 23 June 2023. Whether CalendarSync itself would pass those rules is untested.
+- **Outlook's live local copy is not a usable door.** New Outlook keeps its data in an
+  undocumented binary file, `HxStore.hxd`, inside a protected Office group container, and macOS
+  refuses access without Full Disk Access. Public reverse-engineering projects
+  ([hxstore-decode](https://github.com/mitchell-johnson/hxstore-decode),
+  [hxstore-reverse-engineering](https://github.com/ukd1/hxstore-reverse-engineering)) are read-only
+  and decode mail heuristically. Appointments are [identified as a record type](https://johnson.fyi/post/reverse-engineering-outlook-hxstore)
+  but not decoded. One project warns that record layouts drift with Outlook updates and that Outlook
+  rewrites the file while running. Writes could not reach Exchange, so at best this file could
+  supply the read direction.
 - **Google needs its own OAuth client**, and a client in *Testing* status expires sign-ins
   after seven days. Publishing without verification is allowed for personal use.
 - **Neither vendor's push notifications work for a desktop app** (both require a public
@@ -174,14 +193,37 @@ Full notes: [05-google-calendar-api.md](research/05-google-calendar-api.md). Wha
 | Keychain for tokens, JSON for config/state | Native, inspectable, no dependencies. |
 | Zero third-party Swift packages | Builds with the Command Line Tools; nothing to audit. |
 
+## 6a. Why Apple Calendar became the default connection
+
+The first version talked to Microsoft Graph and Google directly. That turned out to be a dead end for
+a managed university tenant on a private laptop: the Entra admin center and the Azure CLI were both
+blocked, and scripting Outlook only reached a frozen local store. Adding the work account to Apple
+Calendar did work, and EventKit then offers real reading and writing with no registration at all.
+The same holds for Google, which removes the Cloud Console setup. What this changes:
+
+| Topic | Direct APIs | Through EventKit |
+|---|---|---|
+| Setup | App registration, OAuth client, consent | Internet Accounts, one permission prompt |
+| Tag on copies | Hidden extended properties | A marker line in the notes |
+| Series | Expanded by the server, one id per instance | Expanded by EventKit, one id per series, so occurrence dates are part of our id |
+| Ids | Stable | Can change, so copies are re-found by tag and origins by signature |
+| Private events | Readable and settable | Neither (every event read as non-private in a real survey) |
+| Last-modified time | Reliable | Exchange reports the local import time, so it only breaks conflict ties |
+| Failure mode | Errors from the API | Silent: stale data if Apple Calendar stops updating |
+
+A real survey also showed why events must be compared across calendars. One Exchange mailbox already
+held 43 events from the Google calendar, left by an earlier chain of two sync tools through a third
+calendar. Writing copies without checking would have duplicated them, and a chain still running would
+have closed a circle.
+
 ## 7. Deliberately left out / future work
 
 - Incremental reads (Graph `calendarView/delta`, Google `syncToken`) – only worthwhile for
   very large calendars or sub-minute intervals.
 - Series-level recurrence (RRULE mapping, exceptions as exceptions) – would allow editing
   a whole series on the copy side.
-- Exchange on-premises via EWS, and an Apple Calendar (EventKit) connector for people whose
-  tenants keep EWS enabled.
+- Exchange on-premises through a direct EWS connection (Apple Calendar already reaches it).
+- Detecting that Apple Calendar has stopped updating an account.
 - Fuzzy initial matching (title + start + end) to adopt copies made by another tool.
 - Notifications (user notification on sync errors), per-calendar colour mapping,
   multiple calendar pairs.

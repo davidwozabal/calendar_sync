@@ -115,6 +115,14 @@ public final class GoogleCalendarProvider: CalendarProvider, @unchecked Sendable
             // Already deleted.
         }
     }
+
+    /// Google knows busy, free and tentative for a normal event, and at most five reminders.
+    public func storedForm(of event: SyncEvent) -> SyncEvent {
+        var e = event
+        if e.availability == .outOfOffice || e.availability == .workingElsewhere { e.availability = .busy }
+        e.reminderMinutes = Array(e.reminderMinutes.prefix(5))
+        return e
+    }
 }
 
 /// Conversions between Google event JSON and `SyncEvent`.

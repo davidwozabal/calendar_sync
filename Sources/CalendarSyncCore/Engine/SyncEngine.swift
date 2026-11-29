@@ -8,7 +8,24 @@ import Foundation
 /// a content fingerprint of both ends as of the last write; comparing current fingerprints
 /// against them tells the engine which side changed. Edits on a copy flow back to the origin
 /// for fields that are mirrored verbatim; other edits are reverted.
+///
+/// Ids are not trusted to be stable: Apple Calendar can assign a new one after the server
+/// accepts an event. A copy is re-found through its tag and an origin through its signature
+/// before anything is treated as deleted.
+///
+/// Deletions can be put to the user instead of being carried over: with the `ask` policies, an event
+/// whose other half was deleted stays as it is, and a `PendingDeletion` waits in the state until
+/// `resolve` is called with the user's decision. Creating and updating go on meanwhile.
+///
+/// Several engines can share a calendar, each with its own state and tag namespace. To each of them
+/// the others' copies are neither origins nor copies of its own: they are never copied on and never
+/// cleaned up, and they only count as events that are already there. So an event travels one step
+/// only, from its own calendar to the calendars it is linked with.
 public final class SyncEngine: @unchecked Sendable {
+    /// After this many reverts of one copy without its origin changing, the engine assumes a
+    /// server keeps rewriting that copy and leaves it alone instead of writing on every run.
+    public static let maxDriftWrites = 3
+
     private let providers: [Side: CalendarProvider]
     private let options: SyncOptions
     private(set) public var state: SyncState
@@ -16,7 +33,18 @@ public final class SyncEngine: @unchecked Sendable {
     private let logger: SyncLogger
     private let now: Date
     private let timeZone: TimeZone
+    private let namespace: String?
+    private let foreignIds: [Side: Set<String>]
+    private let extraForeign: [Side: [SyncEvent]]
+    /// After a dry run: the copies it would have created, by the side they would be on. The next
+    /// pair's preview takes them into account, as a real run would find them in the calendar.
+    public private(set) var plannedCopies: [Side: [SyncEvent]] = [:]
 
+    /// - Parameters:
+    ///   - namespace: nil for the main pair, otherwise the id of the linked calendar.
+    ///   - foreignIds: events that other pairs know as their copies. Such a copy may have lost its
+    ///     marker, and must still not be taken for an event of the user's.
+    ///   - extraForeign: copies that pairs earlier in a dry run would have created.
     public init(
         providerA: CalendarProvider,
         providerB: CalendarProvider,
@@ -25,7 +53,10 @@ public final class SyncEngine: @unchecked Sendable {
         persist: @escaping (SyncState) throws -> Void,
         logger: SyncLogger,
         now: Date = Date(),
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        namespace: String? = nil,
+        foreignIds: [Side: Set<String>] = [:],
+        extraForeign: [Side: [SyncEvent]] = [:]
     ) {
         self.providers = [.a: providerA, .b: providerB]
         self.options = options
@@ -34,6 +65,9 @@ public final class SyncEngine: @unchecked Sendable {
         self.logger = logger
         self.now = now
         self.timeZone = timeZone
+        self.namespace = namespace
+        self.foreignIds = foreignIds
+        self.extraForeign = extraForeign
     }
 
     // MARK: - Run
@@ -41,16 +75,27 @@ public final class SyncEngine: @unchecked Sendable {
     public func run() async -> SyncReport {
         var report = SyncReport(started: now)
         report.dryRun = options.dryRun
+        // A dry run may reason on the state in memory, but leaves no trace of it.
+        let initialState = state
+        defer { if options.dryRun { state = initialState } }
+
         let window = options.window.interval(now: now, timeZone: timeZone)
-        logger.info("Sync started (window \(ISO8601.string(window.start)) – \(ISO8601.string(window.end)))\(options.dryRun ? " [dry run]" : "")")
+        logger.info("Sync started: \(providers[.a]!.displayName) and \(providers[.b]!.displayName) (window \(ISO8601.string(window.start)) – \(ISO8601.string(window.end)))\(options.dryRun ? " [dry run]" : "")")
         state.lastRunStarted = now
+        plannedCopies = [:]
 
         let eventsA: [SyncEvent]
         let eventsB: [SyncEvent]
+        let relatedA: [SyncEvent]
+        let relatedB: [SyncEvent]
         do {
             async let la = providers[.a]!.listEvents(in: window)
             async let lb = providers[.b]!.listEvents(in: window)
             (eventsA, eventsB) = try await (la, lb)
+            // Without these the check for events that are already there would be incomplete.
+            async let ra = providers[.a]!.relatedEvents(in: window)
+            async let rb = providers[.b]!.relatedEvents(in: window)
+            (relatedA, relatedB) = try await (ra, rb)
         } catch {
             report.fatalError = "Could not list events: \(describe(error))"
             logger.error(report.fatalError!)
@@ -64,18 +109,27 @@ public final class SyncEngine: @unchecked Sendable {
         let forceRefresh = state.contentOptionsHash != nil && state.contentOptionsHash != options.contentOptionsHash
         if forceRefresh { logger.info("Copy options changed; refreshing all copies") }
 
-        let partitioned: [Side: Partition] = [.a: Partition(eventsA, side: .a, logger: logger), .b: Partition(eventsB, side: .b, logger: logger)]
+        let partitioned: [Side: Partition] = [
+            .a: Partition(eventsA, side: .a, state: state, namespace: namespace, foreignIds: foreignIds[.a] ?? [], logger: logger),
+            .b: Partition(eventsB, side: .b, state: state, namespace: namespace, foreignIds: foreignIds[.b] ?? [], logger: logger),
+        ]
 
         for originSide in Side.allCases {
             await syncDirection(
                 originSide: originSide,
                 origins: partitioned[originSide]!.origins,
                 copies: partitioned[originSide.other]!.copies,
+                otherOrigins: partitioned[originSide.other]!.origins,
+                destinationForeign: partitioned[originSide.other]!.foreign + (extraForeign[originSide.other] ?? []),
+                destinationRelated: originSide == .a ? relatedB : relatedA,
                 window: window,
                 forceRefresh: forceRefresh,
                 report: &report
             )
         }
+
+        // Also in a dry run, where the state in memory holds what a real run would leave waiting.
+        report.awaitingCheck = state.pendingDeletions.count
 
         if !options.dryRun {
             var cal = Calendar(identifier: .gregorian)
@@ -92,18 +146,193 @@ public final class SyncEngine: @unchecked Sendable {
         return report
     }
 
+    // MARK: - Undo
+
+    /// Deletes every copy this pair made on both calendars and forgets its pairs. A copy is an event
+    /// in the pair table or one carrying a tag, so nothing else can be touched. With
+    /// `includingOtherPairs`, copies tagged by another pair on these calendars go as well. A copy
+    /// the user chose to keep after its original was deleted stays: it is the only one left of its
+    /// event. `protecting` names such copies of other pairs, by side.
+    public func removeAllCopies(in window: DateInterval, includingOtherPairs: Bool = false, protecting kept: [Side: Set<String>] = [:]) async -> SyncReport {
+        var report = SyncReport(started: now)
+        var targets: [(side: Side, id: String, present: Bool)] = []
+        for side in Side.allCases {
+            let listed: [SyncEvent]
+            do {
+                listed = try await providers[side]!.listEvents(in: window)
+            } catch {
+                // Deleting from a partial picture could leave a mess, so nothing happens at all.
+                report.fatalError = "Could not list events: \(describe(error))"
+                logger.error(report.fatalError!)
+                report.finished = Date()
+                return report
+            }
+            var ids = Set(state.mappings.filter { $0.copySide == side }.map(\.copyId))
+            let protected = kept[side] ?? []
+            for e in listed {
+                guard let id = e.id, let tag = e.syncTag, tag.originSide != side, includingOtherPairs || tag.namespace == namespace else { continue }
+                if state.isKept(e, on: side, namespace: namespace) || protected.contains(SyncState.keptMark(link: tag.linkKey, namespace: tag.namespace)) { continue }
+                ids.insert(id)
+            }
+            ids.subtract(state.keptIds(on: side))
+            ids.subtract(protected)
+            // A copy that is no longer listed, for example because its calendar was deleted, is not
+            // counted as removed.
+            let present = Set(listed.compactMap(\.id))
+            targets += ids.map { (side, $0, present.contains($0)) }
+        }
+        for target in targets {
+            do {
+                try await providers[target.side]!.deleteEvent(id: target.id)
+                if target.present { report.deleted += 1 }
+            } catch {
+                issue(&report, side: target.side, subject: "copy", "could not delete a copy: \(describe(error))")
+            }
+        }
+        if report.issues.isEmpty {
+            state = state.afterReset()
+            save(&report)
+        }
+        report.finished = Date()
+        logger.info("Removed \(report.deleted) copies")
+        return report
+    }
+
+    // MARK: - Decisions on deletions
+
+    /// Carries out the user's decisions on waiting deletions, by entry id. Nothing else is synced.
+    /// Each decision is checked against the calendars once more: if the event that was gone is there
+    /// again, nothing is deleted and the question is dropped.
+    public func resolve(_ decisions: [String: DeletionDecision]) async -> SyncReport {
+        var report = SyncReport(started: now)
+        guard !options.dryRun else {
+            issue(&report, side: nil, subject: "dry run", "nothing is changed while dry run is switched on")
+            report.finished = Date()
+            return report
+        }
+        for entry in state.pendingDeletions {
+            guard let decision = decisions[entry.id] else { continue }
+            let originProvider = providers[entry.originSide]!
+            let copyProvider = providers[entry.originSide.other]!
+            let mapping = entry.paired ? state.mapping(originSide: entry.originSide, originId: entry.originId) : nil
+            let copyId = mapping?.copyId ?? entry.copyId
+            func close(forgetPair: Bool) {
+                if forgetPair, let mapping { state.remove(originSide: mapping.originSide, originId: mapping.originId) }
+                state.pendingDeletions.removeAll { $0.id == entry.id }
+            }
+            func note(_ action: String) {
+                report.actions.append(action)
+                logger.info(action)
+            }
+            do {
+                switch entry.kind {
+                case .originalGone:
+                    if entry.paired, let o = try await originProvider.getEvent(id: entry.originId), !o.isCancelled {
+                        note("\"\(entry.title)\" is on \(originProvider.displayName) again; nothing was deleted")
+                        close(forgetPair: false)
+                        break
+                    }
+                    switch decision {
+                    case .delete:
+                        try await copyProvider.deleteEvent(id: copyId)
+                        report.deleted += 1
+                        note("Deleted \"\(entry.title)\" on \(copyProvider.displayName), as you chose (its original was deleted)")
+                    case .keep:
+                        state.keep(copyId: copyId, link: entry.paired ? SyncTag.linkKey(forOriginId: entry.originId) : entry.originId,
+                                   on: entry.originSide.other, start: entry.time.startInstant)
+                        note("Keeping \"\(entry.title)\" on \(copyProvider.displayName), as you chose; it is no longer synced")
+                    }
+                    close(forgetPair: true)
+                case .copyGone:
+                    guard let mapping else {
+                        close(forgetPair: false)
+                        break
+                    }
+                    if try await copyExists(mapping, near: entry.time, on: copyProvider) {
+                        note("The copy of \"\(entry.title)\" is on \(copyProvider.displayName) again; nothing was deleted")
+                        close(forgetPair: false)
+                        break
+                    }
+                    guard let o = try await originProvider.getEvent(id: entry.originId), !o.isCancelled else {
+                        // Both are gone by now.
+                        close(forgetPair: true)
+                        break
+                    }
+                    // Deleting a meeting would send cancellations to real people.
+                    let isMeeting = !o.attendees.isEmpty || !o.isOrganizer
+                    if decision == .delete, !isMeeting {
+                        try await originProvider.deleteEvent(id: entry.originId)
+                        report.deleted += 1
+                        note("Deleted \"\(entry.title)\" on \(originProvider.displayName), as you chose (its copy was deleted)")
+                    } else {
+                        state.ignoredOrigins.insert(Mapping.key(entry.originSide, entry.originId))
+                        note(decision == .delete
+                            ? "\"\(entry.title)\" on \(originProvider.displayName) is a meeting with other people, so it stays; it is no longer synced"
+                            : "Keeping \"\(entry.title)\" on \(originProvider.displayName), as you chose; it is no longer synced")
+                    }
+                    close(forgetPair: true)
+                }
+                save(&report)
+            } catch {
+                issue(&report, side: entry.remainingSide, subject: entry.title, "could not carry out your choice: \(describe(error))")
+            }
+        }
+        report.awaitingCheck = state.pendingDeletions.count
+        report.finished = Date()
+        return report
+    }
+
+    /// Whether a pair's copy is in its calendar: under the id on record, or under its marker if
+    /// Apple Calendar gave it a new id.
+    private func copyExists(_ m: Mapping, near time: EventTime, on provider: CalendarProvider) async throws -> Bool {
+        if try await provider.getEvent(id: m.copyId) != nil { return true }
+        let around = DateInterval(start: time.startInstant.addingTimeInterval(-2 * 86400), end: max(time.endInstant, time.startInstant).addingTimeInterval(2 * 86400))
+        let key = SyncTag.linkKey(forOriginId: m.originId)
+        return try await provider.listEvents(in: around).contains { e in
+            guard let tag = e.syncTag else { return false }
+            return tag.namespace == namespace && tag.originSide == m.originSide && tag.linkKey == key
+        }
+    }
+
     // MARK: - One direction
 
     private struct Partition {
         var origins: [String: SyncEvent] = [:]
         var copies: [String: SyncEvent] = [:]
+        /// Copies made by another sync pair on this calendar.
+        var foreign: [SyncEvent] = []
 
-        init(_ events: [SyncEvent], side: Side, logger: SyncLogger) {
-            for e in events {
+        init(_ events: [SyncEvent], side: Side, state: SyncState, namespace: String?, foreignIds: Set<String>, logger: SyncLogger) {
+            // A tag stored in visible text can be deleted by accident. The pair table still knows
+            // the event is a copy, and treating it as an origin would copy it back.
+            var knownCopies: [String: Mapping] = [:]
+            for m in state.mappings where m.copySide == side { knownCopies[m.copyId] = m }
+
+            for var e in events {
                 guard let id = e.id else { continue }
+                if state.isKept(e, on: side, namespace: namespace) {
+                    // A copy the user kept after its original was deleted. It stays in this calendar
+                    // only: never cleaned up and never copied on, whether it lost its marker or got
+                    // a new id.
+                    foreign.append(e)
+                    continue
+                }
+                if e.syncTag == nil, let m = knownCopies[id] {
+                    e.syncTag = SyncTag(originSide: m.originSide, originId: m.originId, namespace: namespace)
+                }
+                if e.syncTag == nil, foreignIds.contains(id) {
+                    // Another pair's copy without its marker. That pair's table still knows it.
+                    foreign.append(e)
+                    continue
+                }
                 if let tag = e.syncTag {
+                    if tag.namespace != namespace {
+                        foreign.append(e)
+                        continue
+                    }
                     if tag.originSide == side {
-                        logger.warning("Event \(e.summaryLine) on side \(side.rawValue) claims its origin is on the same side; ignoring it")
+                        // An echo of our own copy, for example through a service mirroring the calendars.
+                        logger.debug("Event \(e.summaryLine) on side \(side.rawValue) carries a tag from its own side; ignoring it")
                         continue
                     }
                     copies[id] = e
@@ -118,6 +347,9 @@ public final class SyncEngine: @unchecked Sendable {
         originSide: Side,
         origins originsSnapshot: [String: SyncEvent],
         copies: [String: SyncEvent],
+        otherOrigins: [String: SyncEvent],
+        destinationForeign: [SyncEvent],
+        destinationRelated: [SyncEvent],
         window: DateInterval,
         forceRefresh: Bool,
         report: inout SyncReport
@@ -133,17 +365,95 @@ public final class SyncEngine: @unchecked Sendable {
         var origins = originsSnapshot
         logger.debug("Processing direction \(label): \(origins.count) origins, \(copies.count) copies")
 
-        // Copies that carry a tag but are unknown to the state: candidates for re-linking.
-        var mappedCopyIds = Set(state.mappings.filter { $0.originSide == originSide }.map(\.copyId))
-        var orphansByOrigin: [String: [SyncEvent]] = [:]
-        for (id, c) in copies where !mappedCopyIds.contains(id) {
-            if let tag = c.syncTag { orphansByOrigin[tag.originId, default: []].append(c) }
-        }
-
-        // Phase 1: known pairs.
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = timeZone
         let slideOutCutoff = cal.date(byAdding: .day, value: 1, to: window.start)!
+        let managed = Transform.managedFields(options: dir)
+
+        func expectedCopy(of o: SyncEvent) -> SyncEvent {
+            let tag = SyncTag(originSide: originSide, originId: o.id!, originSeriesId: o.seriesMasterId, namespace: namespace)
+            return copyProvider.storedForm(of: Transform.makeCopy(of: o, options: dir, tag: tag))
+        }
+
+        // Deletions that wait for the user's decision. `open` collects the questions this run found
+        // to be still standing; the others are dropped at the end.
+        var open = Set<String>()
+        func ask(_ entry: PendingDeletion, on calendar: String) {
+            open.insert(entry.id)
+            if let i = state.pendingDeletions.firstIndex(where: { $0.id == entry.id }) {
+                // Known already. What it shows may have changed, when it was first seen has not.
+                var refreshed = entry
+                refreshed.detectedAt = state.pendingDeletions[i].detectedAt
+                state.pendingDeletions[i] = refreshed
+                return
+            }
+            state.pendingDeletions.append(entry)
+            report.checksAdded += 1
+            let why = entry.kind == .originalGone ? "its original was deleted" : "its copy was deleted"
+            let action = "Ask before deleting \"\(entry.title)\" on \(calendar) (\(why))"
+            report.actions.append(action)
+            logger.info(action)
+            if !options.dryRun { save(&report) }
+        }
+        /// Keeps a question from an earlier run when this run could not look into it again.
+        func stillOpen(_ kind: PendingDeletion.Kind, _ m: Mapping) {
+            let id = PendingDeletion.pairedId(kind, originSide: m.originSide, originId: m.originId)
+            if state.pendingDeletions.contains(where: { $0.id == id }) { open.insert(id) }
+        }
+
+        // Step 1: a copy may have a new id. Its tag says which pair it belongs to.
+        var copiesByLink: [String: [SyncEvent]] = [:]
+        for c in copies.values {
+            if let key = c.syncTag?.linkKey { copiesByLink[key, default: []].append(c) }
+        }
+        var claimedCopyIds = Set(state.mappings.filter { $0.originSide == originSide && copies[$0.copyId] != nil }.map(\.copyId))
+        for m in state.mappings where m.originSide == originSide && copies[m.copyId] == nil {
+            let key = SyncTag.linkKey(forOriginId: m.originId)
+            guard let c = copiesByLink[key]?.first(where: { !claimedCopyIds.contains($0.id!) }) else { continue }
+            var updated = m
+            updated.copyId = c.id!
+            state.upsert(updated)
+            claimedCopyIds.insert(c.id!)
+            logger.debug("Copy of \"\(m.originTitle)\" has a new id; keeping the pair")
+        }
+
+        // Step 2: an origin may have a new id too. If its copy matches exactly one unpaired
+        // origin, that is the same event, and deleting and re-creating it would only cause churn.
+        let mappedOriginIds = Set(state.mappings.filter { $0.originSide == originSide }.map(\.originId))
+        var unmappedOrigins = origins.values.filter {
+            !mappedOriginIds.contains($0.id!) && Transform.filterReason(for: $0, options: dir) == nil
+        }
+        for m in state.mappings where m.originSide == originSide && origins[m.originId] == nil && m.originStart >= slideOutCutoff {
+            guard let c = copies[m.copyId] else { continue }
+            let matches = unmappedOrigins.filter { Transform.sameSignature(expectedCopy(of: $0), c) }
+            guard matches.count == 1, let candidate = matches.first else { continue }
+            unmappedOrigins.removeAll { $0.id == candidate.id }
+            logger.info("Event \(candidate.summaryLine) has a new id on \(originProvider.displayName); keeping its copy")
+            report.orphansAdopted += 1
+            state.remove(originSide: originSide, originId: m.originId)
+            var updated = m
+            updated.originId = candidate.id!
+            updated.originTitle = candidate.title
+            updated.originStart = candidate.time.startInstant
+            state.upsert(updated)
+            guard !options.dryRun else { continue }
+            do {
+                // Only the tag has to change here; the comparison below handles any other change.
+                let stored = try await copyProvider.updateEvent(id: c.id!, with: expectedCopy(of: candidate), fields: [])
+                updated.copyId = stored.id ?? c.id!
+                state.upsert(updated)
+                save(&report)
+            } catch {
+                issue(&report, side: originSide.other, subject: candidate.title, "could not update the copy's tag: \(describe(error))")
+            }
+        }
+
+        // Tagged copies that no pair claims: candidates for re-linking, or strays to clean up.
+        let initiallyMapped = Set(state.mappings.filter { $0.originSide == originSide }.map(\.copyId))
+        var orphansByLink: [String: [SyncEvent]] = [:]
+        for (id, c) in copies where !initiallyMapped.contains(id) {
+            if let key = c.syncTag?.linkKey { orphansByLink[key, default: []].append(c) }
+        }
 
         // Mass-deletion guard: if most mapped origins vanished at once, something is wrong
         // (wrong calendar selected, listing bug, account change). Refuse to delete.
@@ -157,31 +467,84 @@ public final class SyncEngine: @unchecked Sendable {
                   "\(missing.count) of \(inWindow.count) synced events disappeared from \(originProvider.displayName) at once; refusing to delete their copies. If this is intended, enable 'Allow mass deletion' once and sync again.")
         }
 
+        // Same idea for write-backs: many copies that look edited at once are probably not the user's
+        // doing, and writing them back would damage the originals. Nothing happens to them until the
+        // user has looked, so a later manual sync still finds them.
+        var writeBacksSuspended = false
+        if let limit = options.writeBackLimit {
+            let writable = Transform.backPropagatableFields(options: dir).intersection(Transform.hardFields)
+            let edited = state.mappings.filter { m in
+                guard m.originSide == originSide, let o = origins[m.originId], let c = copies[m.copyId],
+                      Transform.filterReason(for: o, options: dir) == nil, o.attendees.isEmpty, o.isOrganizer,
+                      Fingerprint.content(of: c, includeAttendees: false) != m.copyFingerprint else { return false }
+                let diff = Transform.differingFields(actual: c, expected: expectedCopy(of: o)).intersection(managed)
+                return !diff.intersection(writable).isEmpty
+            }.count
+            if edited > limit {
+                writeBacksSuspended = true
+                issue(&report, side: originSide, subject: "safety",
+                      "\(edited) copies on \(copyProvider.displayName) look edited at once, which is unusually many, so automatic sync did not write them back to \(originProvider.displayName). If you did not make those edits, another tool or a server may be changing them. Otherwise check the preview in Settings and press Sync Now.")
+            }
+        }
+
+        // Phase 1: known pairs.
         for m in state.mappings where m.originSide == originSide {
             var origin = origins[m.originId]
-            let copy = copies[m.copyId]
+            var copy = copies[m.copyId]
 
             if origin == nil {
                 if m.originStart < slideOutCutoff {
                     // The origin has slid out of the past edge of the window; leave the pair alone.
                     continue
                 }
-                if deletionsSuspended { continue }
-                if options.verifyDeletions {
+                if deletionsSuspended {
+                    stillOpen(.originalGone, m)
+                    continue
+                }
+                // An original that was moved out of the window is not deleted. Its copy goes without
+                // a question, because nothing is lost: it comes back when the window gets there.
+                var movedOut = false
+                if options.verifyDeletions || options.originDeletionPolicy == .ask {
                     do {
-                        if let fetched = try await originProvider.getEvent(id: m.originId),
-                           !fetched.isCancelled,
-                           DateInterval(start: fetched.time.startInstant, end: max(fetched.time.endInstant, fetched.time.startInstant)).intersects(window) {
-                            logger.debug("Origin \(fetched.summaryLine) missing from listing but still exists; using fetched version")
-                            origin = fetched
+                        if let fetched = try await originProvider.getEvent(id: m.originId), !fetched.isCancelled {
+                            if DateInterval(start: fetched.time.startInstant, end: max(fetched.time.endInstant, fetched.time.startInstant)).intersects(window) {
+                                logger.debug("Origin \(fetched.summaryLine) missing from listing but still exists; using fetched version")
+                                origin = fetched
+                            } else {
+                                movedOut = true
+                            }
                         }
                     } catch {
                         issue(&report, side: originSide, subject: m.originTitle, "could not verify deletion: \(describe(error))")
+                        stillOpen(.originalGone, m)
                         continue
                     }
                 }
                 if origin == nil {
-                    await deleteCopy(copyProvider, copyId: m.copyId, title: m.originTitle, reason: "origin deleted", mapping: m, report: &report)
+                    if movedOut || options.originDeletionPolicy == .deleteCopy {
+                        await deleteCopy(copyProvider, copyId: m.copyId, title: m.originTitle,
+                                         reason: movedOut ? "origin moved out of the sync window" : "origin deleted", mapping: m, report: &report)
+                        continue
+                    }
+                    // The original was deleted and the user decides about its copy. If the copy is
+                    // gone as well, nothing is left to decide.
+                    var remaining = copy
+                    if remaining == nil {
+                        do {
+                            remaining = try await copyProvider.getEvent(id: m.copyId)
+                        } catch {
+                            issue(&report, side: originSide.other, subject: m.originTitle, "could not look up the copy: \(describe(error))")
+                            stillOpen(.originalGone, m)
+                            continue
+                        }
+                    }
+                    if let c = remaining {
+                        ask(PendingDeletion(kind: .originalGone, originSide: originSide, originId: m.originId, copyId: c.id ?? m.copyId,
+                                            title: c.title, time: c.time, detectedAt: now), on: copyProvider.displayName)
+                    } else {
+                        logger.info("\"\(m.originTitle)\" and its copy were both deleted; forgetting the pair")
+                        remove(mapping: m, report: &report)
+                    }
                     continue
                 }
             }
@@ -196,25 +559,49 @@ public final class SyncEngine: @unchecked Sendable {
                 continue
             }
 
-            let tag = SyncTag(originSide: originSide, originId: o.id!, originSeriesId: o.seriesMasterId)
-            let expected = Transform.makeCopy(of: o, options: dir, tag: tag)
+            let expected = expectedCopy(of: o)
+
+            if copy == nil {
+                // Not in the listing. It may have been moved out of the window rather than deleted.
+                do {
+                    copy = try await copyProvider.getEvent(id: m.copyId)
+                } catch {
+                    issue(&report, side: originSide.other, subject: o.title, "could not look up the copy: \(describe(error))")
+                    stillOpen(.copyGone, m)
+                    continue
+                }
+            }
 
             guard let c = copy else {
-                switch options.copyDeletionPolicy {
-                case .recreateCopy:
-                    logger.info("Copy of \(o.summaryLine) was deleted on \(copyProvider.displayName); re-creating it")
-                    await createCopy(copyProvider, origin: o, expected: expected, originSide: originSide, report: &report, note: "re-created")
-                case .deleteOrigin:
-                    await deleteOrigin(originProvider, origin: o, mapping: m, report: &report)
-                    origins.removeValue(forKey: o.id!)
-                case .ignoreOrigin:
-                    logger.info("Copy of \(o.summaryLine) was deleted; origin will no longer be synced")
+                let isMeeting = !o.attendees.isEmpty || !o.isOrganizer
+                func stopSyncing(_ consequence: String) {
+                    logger.info("Copy of \(o.summaryLine) was deleted; \(consequence)")
                     if !options.dryRun {
                         state.ignoredOrigins.insert(Mapping.key(originSide, o.id!))
                         state.remove(originSide: originSide, originId: o.id!)
                         save(&report)
                     }
                     report.actions.append("Stop syncing \(o.summaryLine) (its copy was deleted)")
+                }
+                switch options.copyDeletionPolicy {
+                case .ask where isMeeting:
+                    // The app never deletes a meeting, so there is nothing to decide.
+                    stopSyncing("the original is a meeting with other people, so it stays and is no longer synced")
+                case .ask:
+                    ask(PendingDeletion(kind: .copyGone, originSide: originSide, originId: o.id!, copyId: m.copyId,
+                                        title: o.title, time: o.time, repeats: o.isRecurringInstance, detectedAt: now), on: originProvider.displayName)
+                case .recreateCopy:
+                    logger.info("Copy of \(o.summaryLine) was deleted on \(copyProvider.displayName); re-creating it")
+                    await createCopy(copyProvider, origin: o, expected: expected, originSide: originSide, report: &report, note: "re-created")
+                case .deleteOrigin where isMeeting:
+                    // Deleting a meeting would send cancellations to real people.
+                    logger.info("Copy of \(o.summaryLine) was deleted, but the original is a meeting; re-creating the copy instead of deleting it")
+                    await createCopy(copyProvider, origin: o, expected: expected, originSide: originSide, report: &report, note: "re-created, original is a meeting")
+                case .deleteOrigin:
+                    await deleteOrigin(originProvider, origin: o, mapping: m, report: &report)
+                    origins.removeValue(forKey: o.id!)
+                case .ignoreOrigin:
+                    stopSyncing("origin will no longer be synced")
                 }
                 continue
             }
@@ -223,27 +610,38 @@ public final class SyncEngine: @unchecked Sendable {
             let copyFp = Fingerprint.content(of: c, includeAttendees: false)
             let originChanged = forceRefresh || originFp != m.originFingerprint
             let copyChanged = copyFp != m.copyFingerprint
-            let copyDiff = Transform.differingFields(actual: c, expected: expected)
+            let copyDiff = Transform.differingFields(actual: c, expected: expected).intersection(managed)
+            let hardDiff = copyDiff.intersection(Transform.hardFields)
 
-            if copyDiff.isEmpty {
-                // Copy already matches. Refresh fingerprints silently so that server-side
-                // normalisation or irrelevant origin edits do not trigger writes later.
+            // Nothing to write if the copy matches, if nothing changed since our last write (the
+            // remaining difference is how the server stores it), or if the only change on the copy
+            // is one a server could have made by itself.
+            if copyDiff.isEmpty || (!originChanged && !copyChanged) || (!originChanged && hardDiff.isEmpty) {
                 if originChanged || copyChanged, !options.dryRun {
                     var updated = m
                     updated.originFingerprint = originFp
                     updated.copyFingerprint = copyFp
                     updated.originStart = o.time.startInstant
                     updated.originTitle = o.title
+                    updated.copyId = c.id ?? m.copyId
                     state.upsert(updated)
                 }
                 report.unchanged += 1
                 continue
             }
 
-            switch (originChanged, copyChanged) {
-            case (false, true):
-                await writeBackOrRevert(origin: o, copy: c, expected: expected, dir: dir, originSide: originSide, report: &report, note: "edited on \(copyProvider.displayName)")
-            case (true, true):
+            if writeBacksSuspended, copyChanged, !hardDiff.isEmpty {
+                report.unchanged += 1
+                continue
+            }
+
+            if !originChanged {
+                if let oldId = await writeBackOrRevert(mapping: m, origin: o, copy: c, expected: expected, dir: dir, originSide: originSide, report: &report, note: "edited on \(copyProvider.displayName)") {
+                    origins.removeValue(forKey: oldId)
+                }
+            } else if !copyChanged || hardDiff.isEmpty {
+                await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "origin changed")
+            } else {
                 report.conflicts += 1
                 let copyWins: Bool
                 switch options.conflictPolicy {
@@ -256,37 +654,47 @@ public final class SyncEngine: @unchecked Sendable {
                 }
                 logger.info("Conflict on \(o.summaryLine): both sides changed; \(copyWins ? "copy" : "origin") wins (\(options.conflictPolicy.rawValue))")
                 if copyWins {
-                    await writeBackOrRevert(origin: o, copy: c, expected: expected, dir: dir, originSide: originSide, report: &report, note: "conflict, copy wins")
+                    if let oldId = await writeBackOrRevert(mapping: m, origin: o, copy: c, expected: expected, dir: dir, originSide: originSide, report: &report, note: "conflict, copy wins") {
+                        origins.removeValue(forKey: oldId)
+                    }
                 } else {
-                    await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, report: &report, note: "conflict, origin wins")
+                    await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "conflict, origin wins")
                 }
-            default:
-                await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, report: &report, note: originChanged ? "origin changed" : "copy drifted")
             }
         }
 
         // Phase 2: origins without a mapping.
-        mappedCopyIds = Set(state.mappings.filter { $0.originSide == originSide }.map(\.copyId))
+        let originLinkKeys = Set(origins.keys.map(SyncTag.linkKey(forOriginId:)))
+        // Everything on the destination that is not ours, grouped by day.
+        var theirsByDay: [CalendarDay: [SyncEvent]] = [:]
+        for e in Array(otherOrigins.values) + destinationForeign { theirsByDay[Transform.startDay(of: e, in: timeZone), default: []].append(e) }
+        let reverseDir = options.direction(originSide: originSide.other)
+        var relatedByDay: [CalendarDay: [SyncEvent]] = [:]
+        // This app's own copies in those calendars do not count: they are there because another
+        // calendar is linked too, and each link follows its own settings.
+        for e in destinationRelated where e.syncTag == nil { relatedByDay[Transform.startDay(of: e, in: timeZone), default: []].append(e) }
+        // This direction's own copies. Without them, a service that mirrors one calendar into the other
+        // could echo a copy back as a new event, again and again. Only an exact match counts here,
+        // because a calendar may well hold two events with the same title on one day.
+        let ownCopies = Array(copies.values)
+        var pendingCreates: [(origin: SyncEvent, expected: SyncEvent)] = []
+
         for (id, o) in origins.sorted(by: { $0.value.time.startInstant < $1.value.time.startInstant }) {
             guard state.mapping(originSide: originSide, originId: id) == nil else { continue }
             if state.ignoredOrigins.contains(Mapping.key(originSide, id)) { continue }
+            if let series = o.seriesMasterId, state.ignoredOrigins.contains(Mapping.key(originSide, series)) { continue }
             if let reason = Transform.filterReason(for: o, options: dir) {
                 logger.debug("Skipping \(o.summaryLine): \(reason)")
                 report.skipped += 1
                 continue
             }
-            let tag = SyncTag(originSide: originSide, originId: id, originSeriesId: o.seriesMasterId)
-            let expected = Transform.makeCopy(of: o, options: dir, tag: tag)
+            let expected = expectedCopy(of: o)
+            let key = SyncTag.linkKey(forOriginId: id)
 
-            if var candidates = orphansByOrigin[id], !candidates.isEmpty {
-                // State was lost (or a previous run crashed after creating the copy): re-link.
-                candidates.sort { ($0.lastModified ?? .distantPast) > ($1.lastModified ?? .distantPast) }
-                let keep = candidates.removeFirst()
-                orphansByOrigin[id] = candidates
+            func link(_ keep: SyncEvent, forceWrite: Bool) async {
                 logger.info("Re-linking existing copy of \(o.summaryLine)")
                 report.orphansAdopted += 1
-                mappedCopyIds.insert(keep.id!)
-                if Transform.differingFields(actual: keep, expected: expected).isEmpty {
+                if !forceWrite, Transform.differingFields(actual: keep, expected: expected).intersection(managed).isEmpty {
                     if !options.dryRun {
                         state.upsert(Mapping(originSide: originSide, originId: id, copyId: keep.id!,
                                              originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
@@ -295,40 +703,127 @@ public final class SyncEngine: @unchecked Sendable {
                         save(&report)
                     }
                 } else {
-                    await updateCopy(copyProvider, copyId: keep.id!, origin: o, expected: expected, originSide: originSide, report: &report, note: "re-linked and refreshed")
+                    await updateCopy(copyProvider, copyId: keep.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "re-linked and refreshed")
                 }
+            }
+
+            if var candidates = orphansByLink[key], !candidates.isEmpty {
+                // State was lost (or a previous run crashed after creating the copy): re-link.
+                candidates.sort { ($0.lastModified ?? .distantPast) > ($1.lastModified ?? .distantPast) }
+                let keep = candidates.removeFirst()
+                orphansByLink[key] = candidates
+                await link(keep, forceWrite: false)
                 continue
             }
-            await createCopy(copyProvider, origin: o, expected: expected, originSide: originSide, report: &report, note: nil)
+
+            // State lost and the origin's id changed as well: only the signature is left.
+            if let strayKey = orphansByLink.keys.sorted().first(where: { k in
+                !originLinkKeys.contains(k) && (orphansByLink[k]?.contains { Transform.sameSignature(expected, $0) } ?? false)
+            }), let index = orphansByLink[strayKey]?.firstIndex(where: { Transform.sameSignature(expected, $0) }) {
+                let keep = orphansByLink[strayKey]!.remove(at: index)
+                await link(keep, forceWrite: true)
+                continue
+            }
+
+            // The event is already there, for example because it was entered by hand, invited to both
+            // addresses, or mirrored by another tool. Copying would duplicate it. Both stay out of the
+            // sync for good: if only one of them changes later, the stale one must not look like a new
+            // event and be copied across. When both are part of a series, that holds for the whole
+            // series, because its later occurrences would go stale the same way.
+            let day = Transform.startDay(of: o, in: timeZone)
+            var match: (event: SyncEvent, reason: String)?
+            for other in theirsByDay[day] ?? [] where match == nil {
+                if let reason = Transform.alreadyThereReason(origin: o, other: other, timeZone: timeZone) {
+                    match = (other, reason)
+                } else if Transform.sameSignature(expected, other) {
+                    // Copies that hide their title all look alike, so compare what would be created.
+                    match = (other, "its copy would look the same as an event there")
+                } else if Transform.looksLikeCopy(o, of: other, options: reverseDir) {
+                    // A copy that lost its tag and its pair must never travel back.
+                    match = (other, "looks like a copy of an event there")
+                }
+            }
+            for other in relatedByDay[day] ?? [] where match == nil {
+                if let reason = Transform.alreadyThereReason(origin: o, other: other, timeZone: timeZone) { match = (other, reason + ", in another calendar of that account") }
+            }
+            if match == nil, let echo = ownCopies.first(where: { Transform.sameSignature($0, o) }) {
+                match = (echo, "same as one of the copies")
+            }
+            if let match {
+                logger.info("Leaving \(o.summaryLine) alone: \(match.reason)")
+                report.actions.append("Leave alone \(o.summaryLine) on \(originProvider.displayName): \(match.reason)")
+                report.alreadyOnBoth += 1
+                report.alreadyThereReasons[match.reason, default: 0] += 1
+                // Also in a dry run, whose state is restored at the end: a later occurrence of this
+                // series is skipped by a real run, and the preview must show the same outcome.
+                let wholeSeries = match.event.seriesMasterId != nil ? o.seriesMasterId : nil
+                state.ignoredOrigins.insert(Mapping.key(originSide, wholeSeries ?? id))
+                continue
+            }
+
+            pendingCreates.append((o, expected))
+        }
+
+        if let limit = options.createLimit, pendingCreates.count > limit {
+            issue(&report, side: originSide.other, subject: "safety",
+                  "\(pendingCreates.count) new events would be copied to \(copyProvider.displayName) at once, which is unusually many, so automatic sync did not copy them. If another sync tool is running, stop it first. Otherwise check the preview in Settings and press Sync Now.")
+        } else {
+            for pending in pendingCreates {
+                await createCopy(copyProvider, origin: pending.origin, expected: pending.expected, originSide: originSide, report: &report, note: nil)
+            }
         }
 
         // Phase 3: tagged copies nobody claims (origin deleted while state was lost, or duplicates).
         if options.cleanUpOrphans {
-            for (originId, list) in orphansByOrigin {
-                for orphan in list where !mappedCopyIds.contains(orphan.id!) {
-                    let known = origins[originId] != nil
-                    let reason = known ? "duplicate copy" : "orphaned copy (origin no longer exists)"
-                    logger.info("Removing \(reason) \(orphan.summaryLine) on \(copyProvider.displayName)")
-                    report.actions.append("Delete \(reason) \(orphan.summaryLine) on \(copyProvider.displayName)")
+            let mappedNow = Set(state.mappings.filter { $0.originSide == originSide }.map(\.copyId))
+            let strays = orphansByLink.flatMap { key, list in
+                list.filter { !mappedNow.contains($0.id!) }.map { (key: key, event: $0) }
+            }
+            if !options.allowMassDeletion, strays.count >= options.massDeletionMinimumCount,
+               Double(strays.count) >= options.massDeletionFraction * Double(copies.count) {
+                issue(&report, side: originSide.other, subject: "safety",
+                      "\(strays.count) of \(copies.count) copies on \(copyProvider.displayName) have no known original; refusing to delete them. If this is intended, enable 'Allow mass deletion' once and sync again.")
+                for entry in state.pendingDeletions where !entry.paired && entry.originSide == originSide { open.insert(entry.id) }
+            } else {
+                for stray in strays {
+                    let duplicate = originLinkKeys.contains(stray.key)
+                    if !duplicate, options.originDeletionPolicy == .ask {
+                        // No pair knows this copy and no original answers to its marker.
+                        ask(PendingDeletion(kind: .originalGone, originSide: originSide, originId: stray.key, copyId: stray.event.id!, paired: false,
+                                            title: stray.event.title, time: stray.event.time, detectedAt: now), on: copyProvider.displayName)
+                        continue
+                    }
+                    let reason = duplicate ? "duplicate copy" : "orphaned copy (origin no longer exists)"
+                    logger.info("Removing \(reason) \(stray.event.summaryLine) on \(copyProvider.displayName)")
+                    report.actions.append("Delete \(reason) \(stray.event.summaryLine) on \(copyProvider.displayName)")
                     if options.dryRun { report.orphansDeleted += 1; continue }
                     do {
-                        try await copyProvider.deleteEvent(id: orphan.id!)
+                        try await copyProvider.deleteEvent(id: stray.event.id!)
                         report.orphansDeleted += 1
                     } catch {
-                        issue(&report, side: originSide.other, subject: orphan.title, "could not delete orphan: \(describe(error))")
+                        issue(&report, side: originSide.other, subject: stray.event.title, "could not delete orphan: \(describe(error))")
                     }
                 }
             }
         }
+
+        // A question that no longer arises is dropped: the missing event is there again, or the
+        // pair has slid out of the window.
+        state.pendingDeletions.removeAll { $0.originSide == originSide && !open.contains($0.id) }
     }
 
     // MARK: - Write operations
 
     private func createCopy(_ provider: CalendarProvider, origin o: SyncEvent, expected: SyncEvent, originSide: Side, report: inout SyncReport, note: String?) async {
-        let action = "Create copy of \(o.summaryLine) on \(provider.displayName)" + (note.map { " (\($0))" } ?? "")
+        let details = [note, "from \(providers[originSide]!.displayName)"].compactMap { $0 }
+        let action = "Create copy of \(o.summaryLine) on \(provider.displayName) (\(details.joined(separator: ", ")))"
         report.actions.append(action)
         logger.info(action)
-        if options.dryRun { report.created += 1; return }
+        if options.dryRun {
+            report.created += 1
+            plannedCopies[originSide.other, default: []].append(expected)
+            return
+        }
         do {
             let stored = try await provider.createEvent(expected)
             guard let copyId = stored.id else { throw ProviderError.invalidResponse("created event has no id") }
@@ -343,17 +838,17 @@ public final class SyncEngine: @unchecked Sendable {
         }
     }
 
-    private func updateCopy(_ provider: CalendarProvider, copyId: String, origin o: SyncEvent, expected: SyncEvent, originSide: Side, report: inout SyncReport, note: String) async {
+    private func updateCopy(_ provider: CalendarProvider, copyId: String, origin o: SyncEvent, expected: SyncEvent, originSide: Side, fields: Set<CopyField>, drift: Int? = nil, report: inout SyncReport, note: String) async {
         let action = "Update copy of \(o.summaryLine) on \(provider.displayName) (\(note))"
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.updated += 1; return }
         do {
-            let stored = try await provider.updateEvent(id: copyId, with: expected, fields: Set(CopyField.allCases))
+            let stored = try await provider.updateEvent(id: copyId, with: expected, fields: fields)
             state.upsert(Mapping(originSide: originSide, originId: o.id!, copyId: stored.id ?? copyId,
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
-                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
+                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), driftWrites: drift))
             report.updated += 1
             save(&report)
         } catch {
@@ -364,42 +859,67 @@ public final class SyncEngine: @unchecked Sendable {
         }
     }
 
-    private func writeBackOrRevert(origin o: SyncEvent, copy c: SyncEvent, expected: SyncEvent, dir: DirectionOptions, originSide: Side, report: inout SyncReport, note: String) async {
+    /// Returns the origin's old id if writing to it gave it a new one, as a moved occurrence may get.
+    @discardableResult
+    private func writeBackOrRevert(mapping m: Mapping, origin o: SyncEvent, copy c: SyncEvent, expected: SyncEvent, dir: DirectionOptions, originSide: Side, report: inout SyncReport, note: String) async -> String? {
         let originProvider = providers[originSide]!
         let copyProvider = providers[originSide.other]!
-        let diff = Transform.differingFields(actual: c, expected: expected)
-        let apply = diff.intersection(Transform.backPropagatableFields(options: dir))
+        let managed = Transform.managedFields(options: dir)
+        let diff = Transform.differingFields(actual: c, expected: expected).intersection(managed)
+        var apply = diff.intersection(Transform.backPropagatableFields(options: dir))
+        // Changing a meeting would email its attendees, and others' meetings are not ours to change.
+        let isMeeting = !o.attendees.isEmpty || !o.isOrganizer
+        if isMeeting { apply = [] }
 
         if apply.isEmpty {
-            await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, report: &report, note: "reverting edit on copy: \(diff.map(\.rawValue).sorted().joined(separator: ", ")) not mirrored")
-            return
+            let drift = (m.driftWrites ?? 0) + 1
+            guard drift <= Self.maxDriftWrites else {
+                logger.warning("Copy of \(o.summaryLine) keeps changing on \(copyProvider.displayName); leaving it alone")
+                if !options.dryRun {
+                    var updated = m
+                    updated.copyFingerprint = Fingerprint.content(of: c, includeAttendees: false)
+                    state.upsert(updated)
+                }
+                report.unchanged += 1
+                return nil
+            }
+            let reason = isMeeting ? "the original is a meeting" : "\(diff.map(\.rawValue).sorted().joined(separator: ", ")) not mirrored"
+            await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, drift: drift, report: &report, note: "reverting edit on copy: \(reason)")
+            return nil
         }
 
         let fields = apply.map(\.rawValue).sorted().joined(separator: ", ")
         let action = "Write \(fields) of \(c.summaryLine) back to \(originProvider.displayName) (\(note))"
         report.actions.append(action)
         logger.info(action)
-        if options.dryRun { report.backPropagated += 1; return }
+        if options.dryRun { report.backPropagated += 1; return nil }
         do {
             let newOrigin = Transform.applyBack(fields: apply, from: c, to: o)
             let storedOrigin = try await originProvider.updateEvent(id: o.id!, with: newOrigin, fields: apply)
             report.backPropagated += 1
+            let originIdChanged = storedOrigin.id != nil && storedOrigin.id != o.id
             // Fields that were edited on the copy but cannot flow back are reverted on the copy.
-            let tag = SyncTag(originSide: originSide, originId: storedOrigin.id ?? o.id!, originSeriesId: storedOrigin.seriesMasterId)
-            let expected2 = Transform.makeCopy(of: storedOrigin, options: dir, tag: tag)
+            let tag = SyncTag(originSide: originSide, originId: storedOrigin.id ?? o.id!, originSeriesId: storedOrigin.seriesMasterId, namespace: namespace)
+            let expected2 = copyProvider.storedForm(of: Transform.makeCopy(of: storedOrigin, options: dir, tag: tag))
             var storedCopy = c
-            if !Transform.differingFields(actual: c, expected: expected2).isEmpty {
+            if !Transform.differingFields(actual: c, expected: expected2).intersection(managed).isEmpty {
                 logger.info("Reverting non-mirrored edits on copy \(c.summaryLine)")
-                storedCopy = try await copyProvider.updateEvent(id: c.id!, with: expected2, fields: Set(CopyField.allCases))
+                storedCopy = try await copyProvider.updateEvent(id: c.id!, with: expected2, fields: managed)
                 report.updated += 1
+            } else if originIdChanged {
+                // The copy's tag still names the old id.
+                storedCopy = try await copyProvider.updateEvent(id: c.id!, with: expected2, fields: [])
             }
+            if originIdChanged { state.remove(originSide: originSide, originId: o.id!) }
             state.upsert(Mapping(originSide: originSide, originId: storedOrigin.id ?? o.id!, copyId: storedCopy.id ?? c.id!,
                                  originFingerprint: Fingerprint.content(of: storedOrigin, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: storedCopy, includeAttendees: false),
                                  originStart: storedOrigin.time.startInstant, originTitle: storedOrigin.title, lastSyncedAt: Date()))
             save(&report)
+            return originIdChanged ? o.id! : nil
         } catch {
             issue(&report, side: originSide, subject: o.title, "could not write edit back: \(describe(error))")
+            return nil
         }
     }
 

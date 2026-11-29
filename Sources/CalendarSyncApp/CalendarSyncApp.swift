@@ -8,11 +8,12 @@ struct CalendarSyncApp: App {
     @StateObject private var coordinator = AppDelegate.sharedCoordinator
 
     var body: some Scene {
-        MenuBarExtra {
+        MenuBarExtra(isInserted: .constant(!Diagnostics.isRequested)) {
             MenuContent()
                 .environmentObject(coordinator)
         } label: {
-            MenuBarLabel(isSyncing: coordinator.isSyncing, hasError: coordinator.lastError != nil && !coordinator.isSyncing)
+            MenuBarLabel(isSyncing: coordinator.isSyncing, hasError: coordinator.lastError != nil && !coordinator.isSyncing,
+                         hasChecks: !coordinator.deletionChecks.isEmpty)
         }
         .menuBarExtraStyle(.menu)
 
@@ -26,14 +27,35 @@ struct CalendarSyncApp: App {
 struct MenuBarLabel: View {
     let isSyncing: Bool
     let hasError: Bool
+    /// Deleted events wait for the user's decision.
+    let hasChecks: Bool
+    @Environment(\.openSettings) private var openSettings
+    @MainActor private static var firstRunHandled = false
 
     var body: some View {
-        if isSyncing {
-            Image(systemName: "arrow.triangle.2.circlepath.circle")
-        } else if hasError {
-            Image(systemName: "calendar.badge.exclamationmark")
-        } else {
-            Image(systemName: "calendar.badge.clock")
+        Group {
+            if isSyncing {
+                Image(systemName: "arrow.triangle.2.circlepath.circle")
+            } else if hasError {
+                Image(systemName: "calendar.badge.exclamationmark")
+            } else if hasChecks {
+                Image(systemName: "calendar.badge.minus")
+            } else {
+                Image(systemName: "calendar.badge.clock")
+            }
+        }
+        .task {
+            // First run: bring the user straight to the setup. This lives in a view because
+            // `openSettings` is the only supported way to open the Settings window.
+            guard !Self.firstRunHandled, !Diagnostics.isRequested else { return }
+            Self.firstRunHandled = true
+            let coordinator = AppDelegate.sharedCoordinator
+            await coordinator.refreshSignInStatus()
+            if !coordinator.isReadyToSync {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            }
         }
     }
 }
@@ -43,33 +65,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let coordinator = AppDelegate.sharedCoordinator
+        if Diagnostics.handleLaunchArguments(coordinator: coordinator) { return }
         coordinator.logger.info("CalendarSync started (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"))")
         coordinator.startScheduler()
-        Task { @MainActor in
-            await coordinator.refreshSignInStatus()
-            if !coordinator.isReadyToSync {
-                // First run: bring the user straight to the setup.
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                SettingsOpener.open()
-            }
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
-enum SettingsOpener {
-    @MainActor static func open() {
-        NSApp.activate(ignoringOtherApps: true)
-        // Public API would be the `openSettings` environment action, which is only available
-        // inside a view hierarchy; from AppKit the selector below is what SettingsLink uses.
-        if #available(macOS 14, *) {
-            NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-        } else {
-            NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            NSApp.windows.first { $0.isVisible && $0.canBecomeKey }?.makeKeyAndOrderFront(nil)
-        }
-    }
-}

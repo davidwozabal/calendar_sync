@@ -43,6 +43,23 @@ class FakeProvider: CalendarProvider, @unchecked Sendable {
         try! sync { storage.removeValue(forKey: id) }
     }
 
+    /// Simulates a server or Apple Calendar assigning a new id to an existing event.
+    func rename(_ id: String, to newId: String) {
+        try! sync {
+            guard var e = storage.removeValue(forKey: id) else { return }
+            e.id = newId
+            storage[newId] = e
+        }
+    }
+
+    /// Events in other calendars of the same account.
+    var related: [SyncEvent] = []
+    func relatedEvents(in window: DateInterval) async throws -> [SyncEvent] { related }
+
+    /// What this fake calendar claims it can store; see `CalendarProvider.storedForm(of:)`.
+    var storedFormHook: ((SyncEvent) -> SyncEvent)?
+    func storedForm(of event: SyncEvent) -> SyncEvent { storedFormHook?(event) ?? event }
+
     func event(_ id: String) -> SyncEvent? {
         try! sync { storage[id] }
     }
@@ -105,6 +122,8 @@ class FakeProvider: CalendarProvider, @unchecked Sendable {
     }
 
     var lastUpdateFields: Set<CopyField> = []
+    /// Simulates a write that gives an event a new id, as moving an occurrence of a series may do.
+    var newIdOnUpdate: [String: String] = [:]
 
     func updateEvent(id: String, with event: SyncEvent, fields: Set<CopyField>) async throws -> SyncEvent {
         try sync {
@@ -123,7 +142,13 @@ class FakeProvider: CalendarProvider, @unchecked Sendable {
             if incoming.syncTag != nil { existing.syncTag = incoming.syncTag }
             clock = clock.addingTimeInterval(1)
             existing.lastModified = clock
-            storage[id] = existing
+            if let newId = newIdOnUpdate.removeValue(forKey: id) {
+                storage.removeValue(forKey: id)
+                existing.id = newId
+                storage[newId] = existing
+            } else {
+                storage[id] = existing
+            }
             return existing
         }
     }
@@ -146,10 +171,31 @@ final class NullLogger: SyncLogger, @unchecked Sendable {
 final class Harness {
     let a = FakeProvider(side: .a, name: "Exchange")
     let b = FakeProvider(side: .b, name: "Google")
+    /// One more calendar linked to `a`, as a pair of its own with its own state and marker.
+    let family = FakeProvider(side: .b, name: "Family")
+    static let familyNamespace = "family"
     var state = SyncState()
+    var familyState = SyncState()
+    /// What copies of `family` events show in `a`. This default hides everything and undoes edits.
+    var familyToWork: DirectionOptions = {
+        var d = DirectionOptions()
+        d.titleMode = .fixed("Busy")
+        d.copyDescription = false
+        d.copyLocation = false
+        d.allowEditsOnCopy = false
+        return d
+    }()
+    /// Copies of `a` events in `family`. Off by default: the calendar is only copied into `a`.
+    var familyFromWork: DirectionOptions = {
+        var d = DirectionOptions()
+        d.enabled = false
+        return d
+    }()
+    /// Copies the main pair's last dry run would have put into `a`; see `SyncEngine.plannedCopies`.
+    var planned: [SyncEvent] = []
     var options = SyncOptions()
     let logger = NullLogger()
-    let now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00Z
+    var now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00Z
     let tz = TimeZone(identifier: "Europe/Vienna")!
     var persistCount = 0
 
@@ -161,13 +207,57 @@ final class Harness {
         return .timed(start: start, end: start.addingTimeInterval(duration), timeZone: tz.identifier)
     }
 
+    private func workCopies(_ state: SyncState) -> Set<String> {
+        state.copyIds(on: .a)
+    }
+
+    private func mainEngine() -> SyncEngine {
+        SyncEngine(providerA: a, providerB: b, options: options, state: state,
+                   persist: { [unowned self] s in self.persistCount += 1; self.state = s },
+                   logger: logger, now: now, timeZone: tz,
+                   foreignIds: [.a: workCopies(familyState)])
+    }
+
+    private func familyEngine() -> SyncEngine {
+        SyncEngine(providerA: a, providerB: family,
+                   options: options.forLinkedCalendar(toWork: familyToWork, fromWork: familyFromWork), state: familyState,
+                   persist: { [unowned self] s in self.familyState = s },
+                   logger: logger, now: now, timeZone: tz, namespace: Harness.familyNamespace,
+                   foreignIds: [.a: workCopies(state)], extraForeign: [.a: planned])
+    }
+
+    /// Carries out the user's decisions on waiting deletions of the main pair.
+    @discardableResult
+    func resolve(_ decisions: [String: DeletionDecision]) async -> SyncReport {
+        let engine = mainEngine()
+        let report = await engine.resolve(decisions)
+        state = engine.state
+        return report
+    }
+
+    @discardableResult
+    func resolveFamily(_ decisions: [String: DeletionDecision]) async -> SyncReport {
+        let engine = familyEngine()
+        let report = await engine.resolve(decisions)
+        familyState = engine.state
+        return report
+    }
+
     @discardableResult
     func run() async -> SyncReport {
-        let engine = SyncEngine(providerA: a, providerB: b, options: options, state: state,
-                                persist: { [unowned self] s in self.persistCount += 1; self.state = s },
-                                logger: logger, now: now, timeZone: tz)
+        let engine = mainEngine()
         let report = await engine.run()
         state = engine.state
+        planned = engine.plannedCopies[.a] ?? []
+        return report
+    }
+
+    /// Runs the pair of `a` and `family`, the way the app does after the main pair.
+    @discardableResult
+    func runFamily() async -> SyncReport {
+        let engine = familyEngine()
+        let report = await engine.run()
+        familyState = engine.state
         return report
     }
 }

@@ -9,10 +9,28 @@ extension SyncCoordinator {
             set: { value in self.updateConfig { $0[keyPath: keyPath] = value } }
         )
     }
+}
 
-    func directionKeyPath(_ side: Side) -> WritableKeyPath<AppConfig, DirectionOptions> {
-        side == .a ? \AppConfig.sync.aToB : \AppConfig.sync.bToA
+/// Which way events are copied between the work calendar and another calendar.
+enum LinkDirection: String, CaseIterable, Identifiable {
+    case both, intoWork, outOfWork
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .both: return "Both ways"
+        case .intoWork: return "Into the work calendar only"
+        case .outOfWork: return "Out of the work calendar only"
+        }
     }
+
+    init(intoWork: Bool, outOfWork: Bool) {
+        self = outOfWork ? (intoWork ? .both : .outOfWork) : .intoWork
+    }
+
+    var intoWork: Bool { self != .outOfWork }
+    var outOfWork: Bool { self != .intoWork }
 }
 
 enum TitleModeKind: String, CaseIterable, Identifiable {
@@ -93,9 +111,19 @@ extension ConflictPolicy {
     }
 }
 
+extension OriginDeletionPolicy {
+    var label: String {
+        switch self {
+        case .ask: return "Ask me"
+        case .deleteCopy: return "Remove its copy"
+        }
+    }
+}
+
 extension CopyDeletionPolicy {
     var label: String {
         switch self {
+        case .ask: return "Ask me"
         case .recreateCopy: return "Re-create the copy"
         case .deleteOrigin: return "Delete the original too"
         case .ignoreOrigin: return "Stop syncing that event"

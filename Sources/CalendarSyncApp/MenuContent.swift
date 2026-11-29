@@ -28,7 +28,14 @@ struct MenuContent: View {
             if let err = coordinator.lastError, !coordinator.isSyncing {
                 Text("⚠︎ \(err)").font(.caption).lineLimit(3)
             }
-            if coordinator.config.autoSync, let next = coordinator.nextRunAt, !coordinator.isSyncing {
+            if !coordinator.deletionChecks.isEmpty {
+                let count = coordinator.deletionChecks.count
+                Text(count == 1 ? "1 deleted event waits for your check" : "\(count) deleted events wait for your check")
+            }
+            if coordinator.isReadyToSync, !coordinator.config.setupConfirmed, !coordinator.isSyncing {
+                // After setup, after removing all copies, and after a change of direction.
+                Text("Automatic sync starts after your next Sync Now").font(.caption)
+            } else if coordinator.config.autoSync, let next = coordinator.nextRunAt, !coordinator.isSyncing {
                 Text("Next sync \(Self.relative.localizedString(for: next, relativeTo: Date()))").font(.caption)
             } else if !coordinator.config.autoSync {
                 Text("Automatic sync paused").font(.caption)
@@ -36,6 +43,14 @@ struct MenuContent: View {
         }
 
         Divider()
+
+        if !coordinator.deletionChecks.isEmpty {
+            Button("Check Deleted Events…") {
+                SettingsTab.sync.select()
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            }
+        }
 
         Button("Sync Now") {
             Task { await coordinator.syncNow() }

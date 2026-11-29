@@ -2,11 +2,38 @@ import Foundation
 import Combine
 import AppKit
 
+/// One deletion that waits for the user's decision, with the calendars it concerns.
+public struct DeletionCheck: Identifiable, Hashable, Sendable {
+    /// The pair it belongs to: `SyncCoordinator.mainPairId` or the id of a linked calendar.
+    public var pairId: String
+    public var entry: PendingDeletion
+    /// The calendar that still holds its event, and the calendar the other event was deleted from,
+    /// each as it reads in the middle of a sentence.
+    public var remainingCalendar: String
+    public var deletedCalendar: String
+
+    public var id: String { "\(pairId)/\(entry.id)" }
+
+    public init(pairId: String, entry: PendingDeletion, remainingCalendar: String, deletedCalendar: String) {
+        self.pairId = pairId
+        self.entry = entry
+        self.remainingCalendar = remainingCalendar
+        self.deletedCalendar = deletedCalendar
+    }
+}
+
 /// Glue between configuration, accounts, the engine and a periodic scheduler.
 /// Used by both the menu bar app and the CLI.
 @MainActor
 public final class SyncCoordinator: ObservableObject {
     public static let keychainService = "com.davidwozabal.CalendarSync"
+    /// See `SyncOptions.createLimit`.
+    public static let automaticCreateLimit = 30
+    /// See `SyncOptions.writeBackLimit`.
+    public static let automaticWriteBackLimit = 10
+    /// Names the pair of the work calendar and the main Google calendar where pairs are listed by id.
+    /// Every other pair goes by the id of its linked calendar.
+    public nonisolated static let mainPairId = "main"
 
     @Published public private(set) var config: AppConfig
     @Published public private(set) var isSyncing = false
@@ -15,7 +42,16 @@ public final class SyncCoordinator: ObservableObject {
     @Published public private(set) var nextRunAt: Date?
     @Published public private(set) var microsoftSignedIn = false
     @Published public private(set) var googleSignedIn = false
+    @Published public private(set) var appleCalendarAccess: AppleCalendarAccess = EventKitStore.access
     @Published public private(set) var stateSummary: (pairs: Int, lastSuccess: Date?) = (0, nil)
+    /// How many copies each pair holds, by pair id. A pair is listed while it has synced. Its
+    /// calendars must then stay as they are until its copies have been removed.
+    @Published public private(set) var pairsInUse: [String: Int] = [:]
+    /// Deletions that wait for the user's decision, over all pairs, earliest event first.
+    @Published public private(set) var deletionChecks: [DeletionCheck] = []
+    /// The calendars Apple Calendar shows, and how many events each holds in the sync window.
+    @Published public private(set) var appleCalendars: [CalendarInfo] = []
+    @Published public private(set) var appleEventCounts: [String: Int] = [:]
     /// Incremented for every log entry so views can refresh.
     @Published public private(set) var logTick: Int = 0
 
@@ -23,6 +59,8 @@ public final class SyncCoordinator: ObservableObject {
     public let logger: MemoryLogger
     public let configStore: ConfigStore
     public let stateStore: SyncStateStore
+    /// The connection to Apple Calendar, shared by every calendar reached that way.
+    public let eventStore = EventKitStore()
     public var openURL: @Sendable (URL) -> Void = { url in
         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
     }
@@ -31,7 +69,10 @@ public final class SyncCoordinator: ObservableObject {
     private var microsoftSession: OAuthSession?
     private var googleSession: OAuthSession?
     private var schedulerTask: Task<Void, Never>?
-    private var runQueued = false
+    /// Set while a sync asked for during a run is waiting; false if any such request was manual.
+    private var queuedRunIsAutomatic: Bool?
+    /// See `enterDemoMode`.
+    private var isDemo = false
 
     public init(paths: AppPaths = .default, tokenStorage: TokenStorage? = nil) {
         self.paths = paths
@@ -87,25 +128,365 @@ public final class SyncCoordinator: ObservableObject {
     public func refreshSignInStatus() async {
         microsoftSignedIn = await microsoftSession?.isSignedIn ?? false
         googleSignedIn = await googleSession?.isSignedIn ?? false
+        if !isDemo { appleCalendarAccess = EventKitStore.access }
+    }
+
+    /// Shows the system prompt the first time. Returns whether access is granted.
+    @discardableResult
+    public func requestAppleCalendarAccess() async -> Bool {
+        var granted = false
+        do {
+            granted = try await eventStore.requestAccess()
+        } catch {
+            logger.error("Apple Calendar access failed: \(error.localizedDescription)")
+        }
+        appleCalendarAccess = EventKitStore.access
+        return granted
     }
 
     public func refreshStateSummary() {
-        let s = (try? stateStore.load()) ?? SyncState()
-        stateSummary = (s.mappings.count, s.lastSuccessfulSync)
+        let main = (try? stateStore.load()) ?? SyncState()
+        var inUse: [String: Int] = [:]
+        var pairs = main.mappings.count
+        var checks: [DeletionCheck] = []
+        func collect(_ state: SyncState, pairId: String, otherCalendar: String) {
+            let names: [Side: String] = [.a: "the work calendar", .b: otherCalendar]
+            checks += state.pendingDeletions.map {
+                DeletionCheck(pairId: pairId, entry: $0, remainingCalendar: names[$0.remainingSide]!, deletedCalendar: names[$0.remainingSide.other]!)
+            }
+        }
+        if main.isInUse { inUse[Self.mainPairId] = main.mappings.count }
+        collect(main, pairId: Self.mainPairId, otherCalendar: config.google.appleCalendarName ?? config.google.calendarName ?? "the Google calendar")
+        for row in config.linked {
+            let state = (try? stateStore(forLinked: row.id).load()) ?? SyncState()
+            pairs += state.mappings.count
+            if state.isInUse { inUse[row.id] = state.mappings.count }
+            collect(state, pairId: row.id, otherCalendar: row.appleCalendarName)
+        }
+        stateSummary = (pairs, main.lastSuccessfulSync)
+        pairsInUse = inUse
+        checks.sort { ($0.entry.time.startInstant, $0.id) < ($1.entry.time.startInstant, $1.id) }
+        if checks != deletionChecks { deletionChecks = checks }
     }
 
-    public var isReadyToSync: Bool {
-        microsoftSignedIn && googleSignedIn && !config.google.calendarId.isEmpty
+    public func stateStore(forLinked id: String) -> SyncStateStore {
+        SyncStateStore(url: paths.stateURL(forLinked: id))
+    }
+
+    /// Loads the calendars Apple Calendar shows and their event counts, for the Calendars tab.
+    /// Returns an error text if that failed.
+    @discardableResult
+    public func refreshAppleCalendars() async -> String? {
+        guard !isDemo else { return nil }
+        appleCalendarAccess = EventKitStore.access
+        guard appleCalendarAccess == .granted else { return nil }
+        do {
+            let list = try await eventStore.calendars()
+            let counts = try await eventStore.eventCounts(in: config.sync.window.interval(now: Date(), timeZone: .current))
+            if list != appleCalendars { appleCalendars = list }
+            if counts != appleEventCounts { appleEventCounts = counts }
+            return nil
+        } catch {
+            return describe(error)
+        }
+    }
+
+    /// Fills in made-up calendars and a made-up result, for drawing the Settings tabs in a layout
+    /// check. The calendar list and the access status then stay as given here.
+    public func enterDemoMode(calendars: [CalendarInfo], counts: [String: Int], report: SyncReport?) {
+        isDemo = true
+        appleCalendars = calendars
+        appleEventCounts = counts
+        appleCalendarAccess = .granted
+        lastReport = report
+    }
+
+    public var isReadyToSync: Bool { setupProblems.isEmpty }
+
+    public var usesAppleCalendar: Bool {
+        config.microsoft.connection == .appleCalendar || config.google.connection == .appleCalendar
+    }
+
+    /// Linked calendars need the work calendar to come through Apple Calendar as well, because the
+    /// markers that tell their copies apart are stored there.
+    public var supportsLinkedCalendars: Bool { config.microsoft.connection == .appleCalendar }
+
+    /// The linked calendars that take part in a sync.
+    public var activeLinkedCalendars: [LinkedCalendar] {
+        supportsLinkedCalendars ? config.linked.filter(\.isActive) : []
     }
 
     public var setupProblems: [String] {
         var p: [String] = []
-        if config.microsoft.clientId.isEmpty { p.append("Enter the Microsoft application (client) ID.") }
-        else if !microsoftSignedIn { p.append("Sign in to Microsoft 365.") }
-        if config.google.clientId.isEmpty { p.append("Enter the Google OAuth client ID.") }
-        else if !googleSignedIn { p.append("Sign in to Google.") }
+        if usesAppleCalendar, appleCalendarAccess != .granted {
+            p.append(appleCalendarAccess == .denied
+                ? "Allow CalendarSync under System Settings, Privacy & Security, Calendars."
+                : "Allow CalendarSync to access Apple Calendar.")
+        }
+        switch config.microsoft.connection {
+        case .appleCalendar:
+            if config.microsoft.appleCalendarId?.isEmpty != false { p.append("Choose the work calendar.") }
+        case .directAPI:
+            if config.microsoft.clientId.isEmpty { p.append("Enter the Microsoft application (client) ID.") }
+            else if !microsoftSignedIn { p.append("Sign in to Microsoft 365.") }
+        }
+        switch config.google.connection {
+        case .appleCalendar:
+            if config.google.appleCalendarId?.isEmpty != false { p.append("Choose the Google calendar.") }
+        case .directAPI:
+            if config.google.clientId.isEmpty { p.append("Enter the Google OAuth client ID.") }
+            else if !googleSignedIn { p.append("Sign in to Google.") }
+        }
+        if config.microsoft.connection == .appleCalendar, config.google.connection == .appleCalendar,
+           let a = config.microsoft.appleCalendarId, a == config.google.appleCalendarId {
+            p.append("Choose two different calendars.")
+        }
         if !config.sync.aToB.enabled && !config.sync.bToA.enabled { p.append("Enable at least one sync direction.") }
+        var used = Set<String>()
+        if config.microsoft.connection == .appleCalendar, let id = config.microsoft.appleCalendarId { used.insert(id) }
+        if config.google.connection == .appleCalendar, let id = config.google.appleCalendarId { used.insert(id) }
+        for row in activeLinkedCalendars where !used.insert(row.appleCalendarId).inserted {
+            p.append("\(row.appleCalendarName) is used twice on the Calendars tab.")
+        }
         return p
+    }
+
+    private var workDisplayName: String {
+        "Work calendar" + (config.microsoft.appleCalendarName.map { " (\($0))" } ?? "")
+    }
+
+    private func makeProviders() throws -> (a: CalendarProvider, b: CalendarProvider) {
+        let a: CalendarProvider
+        switch config.microsoft.connection {
+        case .appleCalendar:
+            a = EventKitCalendarProvider(store: eventStore, calendarId: config.microsoft.appleCalendarId ?? "", side: .a,
+                                         displayName: workDisplayName, logger: logger)
+        case .directAPI:
+            a = try microsoftAccount().provider(calendarId: config.microsoft.calendarId, side: .a, displayName: "Microsoft 365" + (config.microsoft.calendarName.map { " (\($0))" } ?? ""))
+        }
+        let b: CalendarProvider
+        switch config.google.connection {
+        case .appleCalendar:
+            b = EventKitCalendarProvider(store: eventStore, calendarId: config.google.appleCalendarId ?? "", side: .b,
+                                         displayName: "Google" + (config.google.appleCalendarName.map { " (\($0))" } ?? ""), logger: logger)
+        case .directAPI:
+            b = try googleAccount().provider(calendarId: config.google.calendarId, side: .b, displayName: "Google" + (config.google.calendarName.map { " (\($0))" } ?? ""))
+        }
+        return (a, b)
+    }
+
+    // MARK: - Calendar pairs
+
+    // What a pair's state is tied to; see `SyncState.calendars`.
+    private var workKey: String {
+        config.microsoft.connection == .appleCalendar
+            ? "apple:\(config.microsoft.appleCalendarId ?? "")"
+            : "graph:\(config.microsoft.calendarId ?? "default")"
+    }
+
+    private var googleKey: String {
+        config.google.connection == .appleCalendar
+            ? "apple:\(config.google.appleCalendarId ?? "")"
+            : "google:\(config.google.calendarId)"
+    }
+
+    private func calendarKeys(forPair id: String) -> [String]? {
+        if id == Self.mainPairId { return [workKey, googleKey] }
+        guard let row = config.linked.first(where: { $0.id == id }) else { return nil }
+        return [workKey, "apple:\(row.appleCalendarId)"]
+    }
+
+    private func loadState(_ store: SyncStateStore) -> SyncState {
+        do {
+            return try store.load()
+        } catch {
+            logger.error(error.localizedDescription)
+            return SyncState()
+        }
+    }
+
+    /// Copies in the work calendar that belong to other pairs, going by their pair tables. A copy
+    /// that lost its marker is still known this way, so no other pair takes it for one of the
+    /// user's own events and copies it on.
+    private func workCopies(ofPairsOtherThan pairId: String) -> Set<String> {
+        var stores: [SyncStateStore] = pairId == Self.mainPairId ? [] : [stateStore]
+        stores += config.linked.filter { $0.id != pairId }.map { stateStore(forLinked: $0.id) }
+        var ids = Set<String>()
+        for store in stores {
+            let state = (try? store.load()) ?? SyncState()
+            ids.formUnion(state.copyIds(on: .a))
+        }
+        return ids
+    }
+
+    /// The pair of the work calendar (side a) and one linked calendar (side b). It has its own state
+    /// and its own marker, so that the pairs cannot mistake each other's copies.
+    private func linkedEngine(_ row: LinkedCalendar, options: SyncOptions, state: SyncState, planned: [SyncEvent]) -> SyncEngine {
+        let work = EventKitCalendarProvider(store: eventStore, calendarId: config.microsoft.appleCalendarId ?? "", side: .a,
+                                            displayName: workDisplayName, logger: logger)
+        let other = EventKitCalendarProvider(store: eventStore, calendarId: row.appleCalendarId, side: .b,
+                                             displayName: row.appleCalendarName, logger: logger)
+        let store = stateStore(forLinked: row.id)
+        return SyncEngine(providerA: work, providerB: other,
+                          options: options.forLinkedCalendar(toWork: row.effectiveToWork, fromWork: row.effectiveFromWork),
+                          state: state, persist: { try store.save($0) }, logger: logger, namespace: row.id,
+                          foreignIds: [.a: workCopies(ofPairsOtherThan: row.id)], extraForeign: [.a: planned])
+    }
+
+    private func existingAppleCalendarIds() async -> Set<String>? {
+        guard EventKitStore.access == .granted, let list = try? await eventStore.calendars() else { return nil }
+        if list != appleCalendars { appleCalendars = list }
+        return Set(list.map(\.id))
+    }
+
+    /// An engine over the calendars a pair's state was made for, used to remove its copies. A
+    /// calendar that no longer exists counts as empty, because its copies went with it.
+    private func removalEngine(pairId: String, existing: Set<String>?) throws -> SyncEngine {
+        guard let configured = calendarKeys(forPair: pairId) else { throw ProviderError.notFound }
+        let store = pairId == Self.mainPairId ? stateStore : stateStore(forLinked: pairId)
+        let state = (try? store.load()) ?? SyncState()
+        let keys = state.calendars?.count == 2 ? state.calendars! : configured
+        var providers: [CalendarProvider] = []
+        for (index, side) in [Side.a, .b].enumerated() {
+            let key = keys[index]
+            if key.hasPrefix("apple:") {
+                guard let existing else {
+                    throw ProviderError.notAuthenticated("CalendarSync may not access Apple Calendar. Allow it under System Settings, Privacy & Security, Calendars.")
+                }
+                let id = String(key.dropFirst("apple:".count))
+                let name = appleCalendars.first { $0.id == id }?.name ?? "a calendar that no longer exists"
+                providers.append(existing.contains(id)
+                    ? EventKitCalendarProvider(store: eventStore, calendarId: id, side: side, displayName: name, logger: logger)
+                    : MissingCalendarProvider(side: side, displayName: name))
+            } else if key == configured[index] {
+                let direct = try makeProviders()
+                providers.append(side == .a ? direct.a : direct.b)
+            } else {
+                providers.append(MissingCalendarProvider(side: side, displayName: "a calendar that is no longer set up"))
+            }
+        }
+        return SyncEngine(providerA: providers[0], providerB: providers[1], options: config.sync, state: state,
+                          persist: { try store.save($0) }, logger: logger, namespace: pairId == Self.mainPairId ? nil : pairId)
+    }
+
+    /// Adds a calendar to sync with the work calendar. It starts out the careful way: its events are
+    /// copied into the work calendar and nothing goes the other way. What its copies show starts out
+    /// the same as for the main Google calendar.
+    public func addLinkedCalendar(_ calendar: CalendarInfo) {
+        guard !config.linked.contains(where: { $0.appleCalendarId == calendar.id }) else { return }
+        var taken = Set(config.linked.map(\.id)).union([Self.mainPairId])
+        var id = LinkedCalendar.makeId(for: calendar.name, taken: taken)
+        // A state file left over from an earlier calendar must not be picked up by a new one.
+        while FileManager.default.fileExists(atPath: paths.stateURL(forLinked: id).path) {
+            taken.insert(id)
+            id = LinkedCalendar.makeId(for: calendar.name, taken: taken)
+        }
+        var row = LinkedCalendar(id: id, appleCalendarId: calendar.id, appleCalendarName: calendar.name, readOnly: !calendar.canWrite,
+                                 toWork: config.sync.bToA, fromWork: config.sync.aToB)
+        row.toWork.enabled = true
+        row.fromWork.enabled = false
+        updateConfig { $0.linked.append(row) }
+        refreshStateSummary()
+    }
+
+    /// Takes a linked calendar out of the sync. Its copies are deleted first: in the work calendar,
+    /// and in the calendar itself if it also received work events. Returns an error text if that
+    /// failed, in which case the calendar stays linked.
+    public func removeLinkedCalendar(_ id: String) async -> String? {
+        guard let row = config.linked.first(where: { $0.id == id }) else { return nil }
+        guard !isSyncing else { return "A sync is running. Try again in a moment." }
+        isSyncing = true
+        defer { isSyncing = false }
+        let state = (try? stateStore(forLinked: id).load()) ?? SyncState()
+        if state.isInUse {
+            do {
+                let engine = try removalEngine(pairId: id, existing: await existingAppleCalendarIds())
+                let window = SyncWindow(pastDays: 400, futureDays: 400).interval(now: Date(), timeZone: .current)
+                let report = await engine.removeAllCopies(in: window)
+                if let problem = report.fatalError ?? report.issues.first?.message {
+                    refreshStateSummary()
+                    return problem
+                }
+                logger.info("Removed \(report.deleted) copies made for \(row.appleCalendarName)")
+            } catch {
+                return describe(error)
+            }
+        }
+        try? FileManager.default.removeItem(at: paths.stateURL(forLinked: id))
+        updateConfig { $0.linked.removeAll { $0.id == id } }
+        refreshStateSummary()
+        return nil
+    }
+
+    /// The settings of one direction of one pair: copies going into the work calendar, or out of it.
+    public func directionOptions(pairId: String, intoWork: Bool) -> DirectionOptions {
+        if let row = config.linked.first(where: { $0.id == pairId }) { return intoWork ? row.toWork : row.fromWork }
+        return intoWork ? config.sync.bToA : config.sync.aToB
+    }
+
+    public func updateDirectionOptions(pairId: String, intoWork: Bool, _ change: (inout DirectionOptions) -> Void) {
+        updateConfig { cfg in
+            if let i = cfg.linked.firstIndex(where: { $0.id == pairId }) {
+                if intoWork { change(&cfg.linked[i].toWork) } else { change(&cfg.linked[i].fromWork) }
+            } else if pairId == Self.mainPairId {
+                if intoWork { change(&cfg.sync.bToA) } else { change(&cfg.sync.aToB) }
+            }
+        }
+    }
+
+    private func describe(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    // MARK: - Decisions on deletions
+
+    /// Carries out the user's decision on one waiting deletion and nothing else: no other event is
+    /// synced by this. Returns an error text if it failed, in which case the question stays.
+    public func decide(_ check: DeletionCheck, _ decision: DeletionDecision) async -> String? {
+        await decide([check], decision)
+    }
+
+    /// The same decision for several waiting deletions.
+    public func decide(_ checks: [DeletionCheck], _ decision: DeletionDecision) async -> String? {
+        guard !isDemo, !checks.isEmpty else { return nil }
+        guard !isSyncing else { return "A sync is running. Try again in a moment." }
+        isSyncing = true
+        defer { finishRun() }
+        var problem: String?
+        for (pairId, group) in Dictionary(grouping: checks, by: \.pairId).sorted(by: { $0.key < $1.key }) {
+            do {
+                let engine: SyncEngine
+                if pairId == Self.mainPairId {
+                    var state = loadState(stateStore)
+                    guard state.bind(to: [workKey, googleKey]) else { problem = problem ?? Self.calendarsChangedMessage; continue }
+                    let (providerA, providerB) = try makeProviders()
+                    let store = stateStore
+                    engine = SyncEngine(providerA: providerA, providerB: providerB, options: config.sync, state: state,
+                                        persist: { try store.save($0) }, logger: logger,
+                                        foreignIds: [.a: workCopies(ofPairsOtherThan: Self.mainPairId)])
+                } else {
+                    guard let row = config.linked.first(where: { $0.id == pairId }) else { problem = problem ?? "That calendar is no longer set up."; continue }
+                    var state = loadState(stateStore(forLinked: row.id))
+                    guard state.bind(to: [workKey, "apple:\(row.appleCalendarId)"]) else { problem = problem ?? Self.calendarsChangedMessage; continue }
+                    engine = linkedEngine(row, options: config.sync, state: state, planned: [])
+                }
+                let report = await engine.resolve(Dictionary(uniqueKeysWithValues: group.map { ($0.entry.id, decision) }))
+                problem = problem ?? report.issues.first?.message
+            } catch {
+                problem = problem ?? describe(error)
+            }
+        }
+        refreshStateSummary()
+        return problem
+    }
+
+    /// Ends a sync or a decision, and starts the sync that was asked for meanwhile, if any.
+    private func finishRun() {
+        isSyncing = false
+        if let queuedAutomatic = queuedRunIsAutomatic {
+            queuedRunIsAutomatic = nil
+            Task { await self.syncNow(automatic: queuedAutomatic) }
+        }
     }
 
     // MARK: - Accounts
@@ -158,13 +539,18 @@ public final class SyncCoordinator: ObservableObject {
 
     // MARK: - Sync
 
-    /// Runs one sync. Concurrent requests are coalesced: a request made while a sync is
-    /// running triggers exactly one more run afterwards.
+    private static let calendarsChangedMessage = "The calendars were changed after the last sync, and copies from before are still recorded. Press Remove All Copies under Advanced, then sync again."
+
+    /// Runs one sync over the main pair and every linked calendar. A sync asked for while one is
+    /// running is run once afterwards. A preview asked for meanwhile is dropped.
     @discardableResult
-    public func syncNow(dryRun: Bool = false) async -> SyncReport? {
+    public func syncNow(dryRun: Bool = false, automatic: Bool = false) async -> SyncReport? {
         if isSyncing {
-            runQueued = true
-            logger.debug("Sync requested while another run is active; queued")
+            if !dryRun {
+                // A manual request outranks an automatic one.
+                queuedRunIsAutomatic = (queuedRunIsAutomatic ?? true) && automatic
+                logger.debug("Sync requested while another run is active; queued")
+            }
             return nil
         }
         guard isReadyToSync else {
@@ -172,39 +558,123 @@ public final class SyncCoordinator: ObservableObject {
             return nil
         }
         isSyncing = true
-        defer {
-            isSyncing = false
-            if runQueued {
-                runQueued = false
-                Task { await self.syncNow(dryRun: dryRun) }
-            }
-        }
+        defer { finishRun() }
         do {
-            let providerA = try microsoftAccount().provider(calendarId: config.microsoft.calendarId, side: .a, displayName: "Microsoft 365" + (config.microsoft.calendarName.map { " (\($0))" } ?? ""))
-            let providerB = try googleAccount().provider(calendarId: config.google.calendarId, side: .b, displayName: "Google" + (config.google.calendarName.map { " (\($0))" } ?? ""))
-            let state: SyncState
-            do {
-                state = try stateStore.load()
-            } catch {
-                logger.error(error.localizedDescription)
-                state = SyncState()
-            }
             var options = config.sync
             options.dryRun = dryRun || config.sync.dryRun
-            let store = stateStore
-            let engine = SyncEngine(providerA: providerA, providerB: providerB, options: options, state: state,
-                                    persist: { try store.save($0) }, logger: logger)
-            let report = await engine.run()
+            if automatic {
+                options.createLimit = Self.automaticCreateLimit
+                options.writeBackLimit = Self.automaticWriteBackLimit
+            }
+            let (providerA, providerB) = try makeProviders()
+            // Copies that pairs earlier in a preview would put into the work calendar.
+            var planned: [SyncEvent] = []
+            var report: SyncReport
+
+            var mainState = loadState(stateStore)
+            if mainState.bind(to: [workKey, googleKey]) {
+                let store = stateStore
+                let engine = SyncEngine(providerA: providerA, providerB: providerB, options: options, state: mainState,
+                                        persist: { try store.save($0) }, logger: logger,
+                                        foreignIds: [.a: workCopies(ofPairsOtherThan: Self.mainPairId)])
+                report = await engine.run()
+                planned = engine.plannedCopies[.a] ?? []
+            } else {
+                report = SyncReport(started: Date())
+                report.dryRun = options.dryRun
+                report.fatalError = Self.calendarsChangedMessage
+                report.finished = Date()
+                logger.error(Self.calendarsChangedMessage)
+            }
+
+            // A newly added calendar waits for a manual sync, as the very first sync does.
+            let rows = activeLinkedCalendars.filter { !automatic || $0.confirmed }
+            if report.fatalError == nil, !rows.isEmpty {
+                report.parts = ["\(providerB.displayName): \(report.changeSummary)"]
+                for row in rows {
+                    var part: SyncReport
+                    var state = loadState(stateStore(forLinked: row.id))
+                    if state.bind(to: [workKey, "apple:\(row.appleCalendarId)"]) {
+                        let engine = linkedEngine(row, options: options, state: state, planned: planned)
+                        part = await engine.run()
+                        planned += engine.plannedCopies[.a] ?? []
+                    } else {
+                        part = SyncReport(started: Date())
+                        part.fatalError = Self.calendarsChangedMessage
+                        logger.error("\(row.appleCalendarName): \(Self.calendarsChangedMessage)")
+                    }
+                    let ran = part.fatalError == nil
+                    if let failure = part.fatalError {
+                        // One calendar failing must not hide what happened with the others.
+                        part.fatalError = nil
+                        part.issues.insert(SyncIssue(side: nil, subject: row.appleCalendarName, message: failure), at: 0)
+                    }
+                    report.merge(part, label: row.appleCalendarName)
+                    if ran, !options.dryRun, !row.confirmed {
+                        updateConfig { cfg in
+                            if let i = cfg.linked.firstIndex(where: { $0.id == row.id }) { cfg.linked[i].confirmed = true }
+                        }
+                    }
+                }
+            }
             lastReport = report
             lastError = report.fatalError ?? report.issues.first.map { "\($0.subject): \($0.message)" }
             refreshStateSummary()
+            if !options.dryRun, report.fatalError == nil, !config.setupConfirmed {
+                updateConfig { $0.setupConfirmed = true }
+            }
             return report
         } catch {
-            let msg = (error as? ProviderError)?.errorDescription ?? error.localizedDescription
+            let msg = describe(error)
             logger.error("Sync could not start: \(msg)")
             lastError = msg
             return nil
         }
+    }
+
+    /// Deletes every copy the app made, for the main Google calendar and for every linked calendar.
+    /// Automatic syncing then waits for the next "Sync Now", otherwise it would simply create all the
+    /// copies again.
+    @discardableResult
+    public func removeAllCopies() async -> SyncReport? {
+        guard !isSyncing else { return nil }
+        isSyncing = true
+        defer { isSyncing = false }
+        let window = SyncWindow(pastDays: 400, futureDays: 400).interval(now: Date(), timeZone: .current)
+        let existing = await existingAppleCalendarIds()
+        var report = SyncReport(started: Date())
+        // Copies in the work calendar that the user chose to keep, whichever pair made them.
+        var kept = ((try? stateStore.load()) ?? SyncState()).keptMarks(on: .a, namespace: nil)
+        for row in config.linked {
+            kept.formUnion(((try? stateStore(forLinked: row.id).load()) ?? SyncState()).keptMarks(on: .a, namespace: row.id))
+        }
+        do {
+            // Linked calendars first: each pair also knows those of its copies that lost their marker.
+            // The main pair then takes whatever still carries a marker, whichever pair made it.
+            for row in config.linked where report.fatalError == nil {
+                let engine = try removalEngine(pairId: row.id, existing: existing)
+                report.merge(await engine.removeAllCopies(in: window, protecting: [.a: kept]), label: row.appleCalendarName)
+            }
+            if report.fatalError == nil {
+                let engine = try removalEngine(pairId: Self.mainPairId, existing: existing)
+                report.merge(await engine.removeAllCopies(in: window, includingOtherPairs: true, protecting: [.a: kept]), label: "Main")
+            }
+        } catch {
+            report.fatalError = describe(error)
+            logger.error("Could not remove the copies: \(report.fatalError!)")
+        }
+        report.parts = []
+        report.finished = Date()
+        lastReport = report
+        lastError = report.fatalError ?? report.issues.first.map { $0.message }
+        if report.fatalError == nil {
+            updateConfig { cfg in
+                cfg.setupConfirmed = false
+                for i in cfg.linked.indices { cfg.linked[i].confirmed = false }
+            }
+        }
+        refreshStateSummary()
+        return report
     }
 
     // MARK: - Scheduler
@@ -223,10 +693,11 @@ public final class SyncCoordinator: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 if Task.isCancelled { break }
                 guard let self else { break }
-                if self.isReadyToSync {
-                    await self.syncNow()
+                await self.refreshSignInStatus()
+                if self.isReadyToSync, self.config.setupConfirmed {
+                    await self.syncNow(automatic: true)
                 } else {
-                    self.logger.debug("Scheduler: not configured yet; skipping")
+                    self.logger.debug("Scheduler: waiting for setup or for the first manual sync")
                 }
                 delay = interval
             }
@@ -245,8 +716,15 @@ public final class SyncCoordinator: ObservableObject {
 
     /// Forgets all pairings (copies stay where they are and will be re-linked by their tags).
     public func resetState() throws {
-        if FileManager.default.fileExists(atPath: paths.stateURL.path) {
-            try FileManager.default.removeItem(at: paths.stateURL)
+        let stores = [stateStore] + config.linked.map { stateStore(forLinked: $0.id) }
+        for store in stores where FileManager.default.fileExists(atPath: store.url.path) {
+            // Events the user chose to keep stay on record, or the next sync would take them for strays.
+            let rest = ((try? store.load()) ?? SyncState()).afterReset()
+            if rest.keptCopies.isEmpty && rest.keptLinks.isEmpty {
+                try? FileManager.default.removeItem(at: store.url)
+            } else {
+                try store.save(rest)
+            }
         }
         refreshStateSummary()
         logger.info("Sync state reset")

@@ -96,7 +96,10 @@ enum AuthTests {
         let gurl = OAuthClient(config: g).authorizationURL(redirectURI: URL(string: "http://127.0.0.1:1/callback")!, state: "s", codeChallenge: "c")
         expect(gurl.absoluteString.contains("access_type=offline"))
         expect(gurl.absoluteString.contains("prompt=consent"))
+        // Must stay identical to the scopes listed in docs/SETUP-google.md.
         expect(gurl.absoluteString.contains("calendar.events"))
+        expect(gurl.absoluteString.contains("calendar.calendarlist.readonly"))
+        expect(!gurl.absoluteString.contains("calendar.readonly"))
 
         // Token exchange through the stubbed network.
         StubProtocol.reset([.init(status: 200, headers: ["Content-Type": "application/json"], body: Data("""

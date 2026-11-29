@@ -108,13 +108,30 @@ struct CalSyncCLI {
         let ms = await MainActor.run { c.microsoftSignedIn }
         let g = await MainActor.run { c.googleSignedIn }
         let summary = await MainActor.run { c.stateSummary }
-        print("Microsoft 365: client \(cfg.microsoft.clientId.isEmpty ? "(not set)" : cfg.microsoft.clientId), tenant \(cfg.microsoft.tenant), \(ms ? "signed in as \(cfg.microsoft.accountEmail ?? "?")" : "not signed in")")
-        print("   calendar: \(cfg.microsoft.calendarName ?? "default") \(cfg.microsoft.calendarId.map { "[\($0.prefix(30))…]" } ?? "")")
-        print("Google:        client \(cfg.google.clientId.isEmpty ? "(not set)" : cfg.google.clientId), \(g ? "signed in as \(cfg.google.accountEmail ?? "?")" : "not signed in")")
-        print("   calendar: \(cfg.google.calendarName ?? cfg.google.calendarId) [\(cfg.google.calendarId)]")
+        if cfg.microsoft.connection == .appleCalendar {
+            print("Work calendar: through Apple Calendar, \(cfg.microsoft.appleCalendarName ?? "not chosen yet")")
+        } else {
+            print("Microsoft 365: client \(cfg.microsoft.clientId.isEmpty ? "(not set)" : cfg.microsoft.clientId), tenant \(cfg.microsoft.tenant), \(ms ? "signed in as \(cfg.microsoft.accountEmail ?? "?")" : "not signed in")")
+            print("   calendar: \(cfg.microsoft.calendarName ?? "default") \(cfg.microsoft.calendarId.map { "[\($0.prefix(30))…]" } ?? "")")
+        }
+        if cfg.google.connection == .appleCalendar {
+            print("Google:        through Apple Calendar, \(cfg.google.appleCalendarName ?? "not chosen yet")")
+        } else {
+            print("Google:        client \(cfg.google.clientId.isEmpty ? "(not set)" : cfg.google.clientId), \(g ? "signed in as \(cfg.google.accountEmail ?? "?")" : "not signed in")")
+            print("   calendar: \(cfg.google.calendarName ?? cfg.google.calendarId) [\(cfg.google.calendarId)]")
+        }
+        if await MainActor.run(body: { c.usesAppleCalendar }) {
+            print("Note:          macOS grants Apple Calendar access per app, so use the menu bar app for that connection.")
+        }
         print("Directions:    MS→Google \(cfg.sync.aToB.enabled ? "on" : "off"), Google→MS \(cfg.sync.bToA.enabled ? "on" : "off")")
+        for row in cfg.linked {
+            print("Also linked:   \(row.appleCalendarName): into work \(row.effectiveToWork.enabled ? "on" : "off"), out of work \(row.effectiveFromWork.enabled ? "on" : "off"), edits on copies \(row.effectiveToWork.allowEditsOnCopy ? "go back" : "are undone")\(row.confirmed ? "" : ", waiting for a manual sync")")
+        }
         print("Schedule:      every \(cfg.intervalMinutes) min (\(cfg.autoSync ? "enabled" : "paused")), window -\(cfg.sync.window.pastDays)/+\(cfg.sync.window.futureDays) days")
+        print("Deletions:     original deleted: \(cfg.sync.originDeletionPolicy == .ask ? "ask" : "remove its copy"); copy deleted: \(cfg.sync.copyDeletionPolicy == .ask ? "ask" : cfg.sync.copyDeletionPolicy.rawValue)")
         print("State:         \(summary.pairs) synced pairs, last success \(summary.lastSuccess.map(ISO8601.string) ?? "never")")
+        let waiting = await MainActor.run { c.deletionChecks.count }
+        if waiting > 0 { print("Waiting:       \(waiting) deleted event\(waiting == 1 ? "" : "s") wait\(waiting == 1 ? "s" : "") for your check in the app") }
         let problems = await MainActor.run { c.setupProblems }
         if !problems.isEmpty { print("To do:         " + problems.joined(separator: " ")) }
     }

@@ -84,12 +84,32 @@ public struct SyncTag: Hashable, Codable, Sendable {
     public var originId: String
     public var originSeriesId: String?
     public var version: Int
+    /// Which sync pair made the copy: nil for the main pair, otherwise the id of a linked calendar.
+    /// The work calendar belongs to several pairs, and each must treat the others' copies as neither
+    /// its own events nor its own copies.
+    public var namespace: String?
 
-    public init(originSide: Side, originId: String, originSeriesId: String? = nil, version: Int = SyncTag.currentVersion) {
+    public init(originSide: Side, originId: String, originSeriesId: String? = nil, version: Int = SyncTag.currentVersion, namespace: String? = nil) {
         self.originSide = originSide
         self.originId = originId
         self.originSeriesId = originSeriesId
         self.version = version
+        self.namespace = namespace
+    }
+
+    /// Marks an `originId` that holds only the link key of the real id. Tags stored in visible
+    /// text (Apple Calendar has no hidden metadata) use the short key to stay unobtrusive.
+    public static let hashedPrefix = "key:"
+
+    /// Short, stable value that connects a copy to its origin whichever form the tag has.
+    public static func linkKey(forOriginId id: String) -> String {
+        String(Fingerprint.sha256("calsync-link|" + id).prefix(16))
+    }
+
+    public var linkKey: String {
+        originId.hasPrefix(SyncTag.hashedPrefix)
+            ? String(originId.dropFirst(SyncTag.hashedPrefix.count))
+            : SyncTag.linkKey(forOriginId: originId)
     }
 }
 

@@ -2,17 +2,28 @@ import SwiftUI
 import ServiceManagement
 import CalendarSyncCore
 
+/// The tabs of the Settings window. The one shown last is remembered, and the menu can ask for one.
+enum SettingsTab: String {
+    case accounts, calendars, sync, privacy, log, advanced
+
+    static let storageKey = "settingsTab"
+
+    /// Makes the Settings window open on this tab.
+    func select() { UserDefaults.standard.set(rawValue, forKey: Self.storageKey) }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var coordinator: SyncCoordinator
+    @AppStorage(SettingsTab.storageKey) private var tab = SettingsTab.accounts.rawValue
 
     var body: some View {
-        TabView {
-            AccountsTab().tabItem { Label("Accounts", systemImage: "person.crop.circle") }
-            CalendarsTab().tabItem { Label("Calendars", systemImage: "calendar") }
-            SyncTab().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-            PrivacyTab().tabItem { Label("Content & Privacy", systemImage: "eye.slash") }
-            LogTab().tabItem { Label("Log", systemImage: "doc.text.magnifyingglass") }
-            AdvancedTab().tabItem { Label("Advanced", systemImage: "gearshape.2") }
+        TabView(selection: $tab) {
+            AccountsTab().tabItem { Label("Accounts", systemImage: "person.crop.circle") }.tag(SettingsTab.accounts.rawValue)
+            CalendarsTab().tabItem { Label("Calendars", systemImage: "calendar") }.tag(SettingsTab.calendars.rawValue)
+            SyncTab().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }.tag(SettingsTab.sync.rawValue)
+            PrivacyTab().tabItem { Label("Content & Privacy", systemImage: "eye.slash") }.tag(SettingsTab.privacy.rawValue)
+            LogTab().tabItem { Label("Log", systemImage: "doc.text.magnifyingglass") }.tag(SettingsTab.log.rawValue)
+            AdvancedTab().tabItem { Label("Advanced", systemImage: "gearshape.2") }.tag(SettingsTab.advanced.rawValue)
         }
         .frame(width: 660, height: 560)
     }
@@ -25,32 +36,75 @@ struct AccountsTab: View {
     @State private var busy: Side?
     @State private var error: String?
 
+    private let internetAccounts = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension")!
+    private let calendarPrivacy = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")!
+
     var body: some View {
         Form {
             Section {
-                TextField("Application (client) ID", text: coordinator.binding(\.microsoft.clientId))
-                    .textFieldStyle(.roundedBorder)
-                TextField("Tenant (common, organizations, or your tenant ID)", text: coordinator.binding(\.microsoft.tenant))
-                    .textFieldStyle(.roundedBorder)
-                accountRow(side: .a, signedIn: coordinator.microsoftSignedIn, email: coordinator.config.microsoft.accountEmail,
-                           disabled: coordinator.config.microsoft.clientId.trimmingCharacters(in: .whitespaces).isEmpty)
-                Text("Register a free app in the Microsoft Entra admin center (Mobile and desktop application, redirect URI http://localhost/callback, delegated permission Calendars.ReadWrite). See docs/SETUP-microsoft.md.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Connect through", selection: coordinator.binding(\.microsoft.connection)) {
+                    Text("Apple Calendar (recommended)").tag(ConnectionKind.appleCalendar)
+                    Text("Microsoft Graph, with my own app registration").tag(ConnectionKind.directAPI)
+                }
+                if coordinator.config.microsoft.connection == .directAPI {
+                    TextField("Application (client) ID", text: coordinator.binding(\.microsoft.clientId))
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Tenant (common, organizations, or your tenant ID)", text: coordinator.binding(\.microsoft.tenant))
+                        .textFieldStyle(.roundedBorder)
+                    accountRow(side: .a, signedIn: coordinator.microsoftSignedIn, email: coordinator.config.microsoft.accountEmail,
+                               disabled: coordinator.config.microsoft.clientId.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Text("Needs a free app registration in Microsoft Entra, which your organisation may not allow. See docs/SETUP-microsoft.md.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } header: {
-                Label("Microsoft 365 / Exchange Online", systemImage: "building.2")
+                Label("Work calendar (Microsoft 365 / Exchange)", systemImage: "building.2")
             }
 
             Section {
-                TextField("OAuth client ID", text: coordinator.binding(\.google.clientId))
-                    .textFieldStyle(.roundedBorder)
-                SecureField("OAuth client secret", text: coordinator.binding(\.google.clientSecret))
-                    .textFieldStyle(.roundedBorder)
-                accountRow(side: .b, signedIn: coordinator.googleSignedIn, email: coordinator.config.google.accountEmail,
-                           disabled: coordinator.config.google.clientId.trimmingCharacters(in: .whitespaces).isEmpty)
-                Text("Create a free OAuth client of type “Desktop app” in Google Cloud Console, enable the Google Calendar API and publish the consent screen (otherwise sign-in expires after 7 days). See docs/SETUP-google.md.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Connect through", selection: coordinator.binding(\.google.connection)) {
+                    Text("Apple Calendar (recommended)").tag(ConnectionKind.appleCalendar)
+                    Text("Google Calendar API, with my own OAuth client").tag(ConnectionKind.directAPI)
+                }
+                if coordinator.config.google.connection == .directAPI {
+                    TextField("OAuth client ID", text: coordinator.binding(\.google.clientId))
+                        .textFieldStyle(.roundedBorder)
+                    SecureField("OAuth client secret", text: coordinator.binding(\.google.clientSecret))
+                        .textFieldStyle(.roundedBorder)
+                    accountRow(side: .b, signedIn: coordinator.googleSignedIn, email: coordinator.config.google.accountEmail,
+                               disabled: coordinator.config.google.clientId.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Text("Needs a free OAuth client in Google Cloud Console. See docs/SETUP-google.md.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } header: {
-                Label("Google Calendar", systemImage: "globe")
+                Label("Google calendar", systemImage: "globe")
+            }
+
+            if coordinator.usesAppleCalendar {
+                Section {
+                    HStack {
+                        switch coordinator.appleCalendarAccess {
+                        case .granted:
+                            Label("CalendarSync may use your calendars", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            Spacer()
+                        case .notDetermined:
+                            Label("Access not granted yet", systemImage: "xmark.circle").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Allow Access…") { Task { await coordinator.requestAppleCalendarAccess() } }
+                        case .denied:
+                            Label("Access was refused", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Privacy Settings") { NSWorkspace.shared.open(calendarPrivacy) }
+                        }
+                    }
+                    HStack {
+                        Text("Add your work and Google accounts under Internet Accounts, with Calendars switched on. CalendarSync then works with the calendars Apple Calendar shows, and needs no registration of its own. If new events stop arriving, check Apple Calendar for an account error: CalendarSync only sees what it has stored.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Internet Accounts") { NSWorkspace.shared.open(internetAccounts) }
+                    }
+                } header: {
+                    Label("Apple Calendar", systemImage: "calendar")
+                }
             }
 
             if let error {
@@ -105,31 +159,69 @@ struct CalendarsTab: View {
     @State private var googleCalendars: [CalendarInfo] = []
     @State private var loading = false
     @State private var error: String?
+    @State private var removing: LinkedCalendar?
+    @State private var busyRow: String?
+
+    private var config: AppConfig { coordinator.config }
+    private var mainInUse: Bool { coordinator.pairsInUse[SyncCoordinator.mainPairId] != nil }
+    private var calendarsLoaded: Bool { !coordinator.appleCalendars.isEmpty }
 
     var body: some View {
         Form {
             Section {
-                calendarPicker(title: "Microsoft 365 calendar", calendars: microsoftCalendars,
-                               selection: coordinator.config.microsoft.calendarId ?? "",
-                               fallbackName: coordinator.config.microsoft.calendarName ?? "Default calendar") { cal in
-                    coordinator.updateConfig { $0.microsoft.calendarId = cal.isPrimary ? nil : cal.id; $0.microsoft.calendarName = cal.name }
-                }
-                calendarPicker(title: "Google calendar", calendars: googleCalendars,
-                               selection: coordinator.config.google.calendarId,
-                               fallbackName: coordinator.config.google.calendarName ?? "primary") { cal in
-                    coordinator.updateConfig { $0.google.calendarId = cal.id; $0.google.calendarName = cal.name }
-                }
-                HStack {
-                    Button("Reload Calendars") { Task { await load() } }
-                        .disabled(loading || !(coordinator.microsoftSignedIn || coordinator.googleSignedIn))
-                    if loading { ProgressView().controlSize(.small) }
-                    Spacer()
+                microsoftPicker
+                if config.microsoft.connection == .appleCalendar {
+                    selectionNote(config.microsoft.appleCalendarId, locked: !coordinator.pairsInUse.isEmpty)
                 }
             } header: {
-                Text("Which calendars to keep in sync")
+                Text("Work calendar")
             } footer: {
-                Text("Events from the Microsoft calendar are copied into the Google calendar and vice versa, according to the Sync and Content & Privacy settings. Using your main calendars is fine: copies are tagged so the app never mistakes them for your own events.")
+                Text("Every calendar below syncs with this one. The event counts are for the days set on the Sync tab.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section {
+                googlePicker
+                if config.google.connection == .appleCalendar {
+                    selectionNote(config.google.appleCalendarId, locked: mainInUse)
+                }
+                Picker("Direction", selection: mainDirection) {
+                    ForEach(LinkDirection.allCases) { Text($0.label).tag($0) }
+                }
+            } header: {
+                Text("Main Google calendar")
+            }
+
+            if coordinator.supportsLinkedCalendars {
+                ForEach(config.linked) { row in linkedSection(row) }
+            }
+
+            Section {
+                HStack {
+                    if coordinator.supportsLinkedCalendars {
+                        Menu("Add Calendar") {
+                            ForEach(addableCalendars) { cal in
+                                Button(label(cal)) { coordinator.addLinkedCalendar(cal) }
+                            }
+                        }
+                        .fixedSize()
+                        .disabled(addableCalendars.isEmpty)
+                    }
+                    Spacer()
+                    if loading { ProgressView().controlSize(.small) }
+                    Button("Reload Calendars") { Task { await load() } }.disabled(loading)
+                }
+            } header: {
+                if coordinator.supportsLinkedCalendars { Text("More calendars") }
+            } footer: {
+                if coordinator.supportsLinkedCalendars {
+                    Text("Each calendar has its own direction. What its copies show, and whether an edit on a copy goes back to the original, is set per calendar under Content & Privacy. A copy never travels on: events from one of these calendars reach the work calendar and stop there. A calendar you add, or whose direction you change, starts with your next Sync Now.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if coordinator.usesAppleCalendar, coordinator.appleCalendarAccess != .granted {
+                Section { Text("Allow access to Apple Calendar on the Accounts tab first.").foregroundStyle(.orange) }
             }
             if let error {
                 Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -137,6 +229,101 @@ struct CalendarsTab: View {
         }
         .formStyle(.grouped)
         .task { await load() }
+        .confirmationDialog(removing.map { "Remove \($0.appleCalendarName) from the sync?" } ?? "",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            presenting: removing) { row in
+            Button("Remove", role: .destructive) {
+                busyRow = row.id
+                Task {
+                    error = await coordinator.removeLinkedCalendar(row.id)
+                    busyRow = nil
+                }
+            }
+        } message: { row in
+            Text("The copies made for \(row.appleCalendarName) are deleted. Your own events stay, in the work calendar and in \(row.appleCalendarName).")
+        }
+    }
+
+    // MARK: Main pair
+
+    @ViewBuilder private var microsoftPicker: some View {
+        if config.microsoft.connection == .appleCalendar {
+            applePicker(title: "Calendar", selection: config.microsoft.appleCalendarId, locked: !coordinator.pairsInUse.isEmpty) { cal in
+                coordinator.updateConfig { $0.microsoft.appleCalendarId = cal?.id; $0.microsoft.appleCalendarName = cal?.name }
+            }
+        } else {
+            calendarPicker(title: "Microsoft 365 calendar", calendars: microsoftCalendars,
+                           selection: config.microsoft.calendarId ?? "",
+                           fallbackName: config.microsoft.calendarName ?? "Default calendar") { cal in
+                coordinator.updateConfig { $0.microsoft.calendarId = cal.isPrimary ? nil : cal.id; $0.microsoft.calendarName = cal.name }
+            }
+        }
+    }
+
+    @ViewBuilder private var googlePicker: some View {
+        if config.google.connection == .appleCalendar {
+            applePicker(title: "Calendar", selection: config.google.appleCalendarId, locked: mainInUse) { cal in
+                coordinator.updateConfig { $0.google.appleCalendarId = cal?.id; $0.google.appleCalendarName = cal?.name }
+            }
+        } else {
+            calendarPicker(title: "Google calendar", calendars: googleCalendars,
+                           selection: config.google.calendarId,
+                           fallbackName: config.google.calendarName ?? "primary") { cal in
+                coordinator.updateConfig { $0.google.calendarId = cal.id; $0.google.calendarName = cal.name }
+            }
+        }
+    }
+
+    /// A change of direction waits for a manual Sync Now, like a first sync: it can mean many new copies.
+    private var mainDirection: Binding<LinkDirection> {
+        Binding(
+            get: { LinkDirection(intoWork: config.sync.bToA.enabled, outOfWork: config.sync.aToB.enabled) },
+            set: { direction in
+                coordinator.updateConfig {
+                    $0.sync.bToA.enabled = direction.intoWork
+                    $0.sync.aToB.enabled = direction.outOfWork
+                    $0.setupConfirmed = false
+                }
+            })
+    }
+
+    private func exists(_ id: String?) -> Bool {
+        coordinator.appleCalendars.contains { $0.id == id }
+    }
+
+    /// The name with the number of events, which tells apart calendars with nearly the same name.
+    private func label(_ cal: CalendarInfo) -> String {
+        let count = coordinator.appleEventCounts[cal.id] ?? 0
+        return cal.pickerLabel + (count == 0 ? ", no events" : count == 1 ? ", 1 event" : ", \(count) events")
+    }
+
+    /// There is deliberately no preselection: the wrong calendar would receive a lot of copies. Once
+    /// copies exist the choice is locked, because they would be left behind in the old calendar.
+    private func applePicker(title: String, selection: String?, locked: Bool, onSelect: @escaping (CalendarInfo?) -> Void) -> some View {
+        Picker(title, selection: Binding(
+            get: { exists(selection) ? selection ?? "" : "" },
+            set: { id in onSelect(coordinator.appleCalendars.first { $0.id == id }) }
+        )) {
+            Text("Choose a calendar…").tag("")
+            ForEach(coordinator.appleCalendars.filter(\.canWrite)) { cal in
+                Text(label(cal)).tag(cal.id)
+            }
+        }
+        .disabled(locked && exists(selection))
+    }
+
+    @ViewBuilder
+    private func selectionNote(_ id: String?, locked: Bool) -> some View {
+        if calendarsLoaded, let id, !id.isEmpty, !exists(id) {
+            Label(locked
+                  ? "The calendar chosen before no longer exists in Apple Calendar. Press Remove All Copies… under Advanced, then choose another."
+                  : "The calendar chosen before no longer exists in Apple Calendar. Choose another.",
+                  systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.orange)
+        } else if locked {
+            Text("Copies have been made for this calendar. To choose another, press Remove All Copies… under Advanced first.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder
@@ -155,17 +342,79 @@ struct CalendarsTab: View {
         }
     }
 
+    // MARK: Linked calendars
+
+    private var addableCalendars: [CalendarInfo] {
+        coordinator.appleCalendars.filter { cal in
+            cal.id != config.microsoft.appleCalendarId && cal.id != config.google.appleCalendarId
+                && !config.linked.contains { $0.appleCalendarId == cal.id }
+        }
+    }
+
+    @ViewBuilder
+    private func linkedSection(_ row: LinkedCalendar) -> some View {
+        let info = coordinator.appleCalendars.first { $0.id == row.appleCalendarId }
+        Section {
+            LabeledContent("Calendar") { Text(info.map(label) ?? row.appleCalendarName) }
+            if calendarsLoaded, info == nil {
+                Label("This calendar no longer exists in Apple Calendar. Remove it here.", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Picker("Direction", selection: direction(of: row)) {
+                ForEach(row.readOnly ? [LinkDirection.intoWork] : LinkDirection.allCases) { Text($0.label).tag($0) }
+            }
+            HStack {
+                Text(status(of: row)).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if busyRow == row.id { ProgressView().controlSize(.small) }
+                Button("Remove…", role: .destructive) { removing = row }
+                    .disabled(coordinator.isSyncing)
+            }
+        } header: {
+            Text(row.appleCalendarName)
+        }
+    }
+
+    private func direction(of row: LinkedCalendar) -> Binding<LinkDirection> {
+        Binding(
+            get: { LinkDirection(intoWork: row.toWork.enabled, outOfWork: row.effectiveFromWork.enabled) },
+            set: { direction in
+                coordinator.updateConfig { cfg in
+                    guard let i = cfg.linked.firstIndex(where: { $0.id == row.id }) else { return }
+                    cfg.linked[i].toWork.enabled = direction.intoWork
+                    cfg.linked[i].fromWork.enabled = direction.outOfWork
+                    cfg.linked[i].confirmed = false
+                }
+            })
+    }
+
+    private func status(of row: LinkedCalendar) -> String {
+        var parts: [String] = []
+        if row.readOnly { parts.append("Read-only calendar.") }
+        if !row.confirmed {
+            parts.append("Starts with your next Sync Now.")
+        } else if let copies = coordinator.pairsInUse[row.id] {
+            parts.append(copies == 1 ? "1 copy so far." : "\(copies) copies so far.")
+        }
+        return parts.joined(separator: " ")
+    }
+
     private func load() async {
         guard !loading else { return }
         loading = true
         error = nil
         defer { loading = false }
+        await coordinator.refreshSignInStatus()
+        coordinator.refreshStateSummary()
         var problems: [String] = []
-        if coordinator.microsoftSignedIn {
+        if coordinator.usesAppleCalendar, let problem = await coordinator.refreshAppleCalendars() {
+            problems.append("Apple Calendar: \(problem)")
+        }
+        if config.microsoft.connection == .directAPI, coordinator.microsoftSignedIn {
             do { microsoftCalendars = try await coordinator.microsoftAccount().listCalendars() }
             catch { problems.append("Microsoft: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)") }
         }
-        if coordinator.googleSignedIn {
+        if config.google.connection == .directAPI, coordinator.googleSignedIn {
             do { googleCalendars = try await coordinator.googleAccount().listCalendars() }
             catch { problems.append("Google: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)") }
         }
@@ -175,18 +424,112 @@ struct CalendarsTab: View {
 
 // MARK: - Sync
 
+/// One deletion that waits for the user: what is left, what happened, and the two choices.
+struct DeletionCheckRow: View {
+    let check: DeletionCheck
+    let disabled: Bool
+    let decide: (DeletionDecision) -> Void
+
+    /// The event that is still there is a copy, because its original is the one that went.
+    private var remainingIsCopy: Bool { check.entry.kind == .originalGone }
+
+    private var explanation: String {
+        if !check.entry.paired {
+            return "This copy in \(check.remainingCalendar) has no original in \(check.deletedCalendar) any more."
+        }
+        if remainingIsCopy {
+            return "The original in \(check.deletedCalendar) was deleted. Its copy in \(check.remainingCalendar) is still there."
+        }
+        return "The copy in \(check.deletedCalendar) was deleted. The original in \(check.remainingCalendar) is still there."
+            + (check.entry.repeats ? " It repeats, and deleting removes this date only." : "")
+    }
+
+    static func when(_ time: EventTime, timeZone: TimeZone = .current) -> String {
+        let day = Date.FormatStyle(timeZone: timeZone).weekday(.abbreviated).day().month(.abbreviated)
+        let clock = Date.FormatStyle(timeZone: timeZone).hour().minute()
+        switch time {
+        case .allDay(let start, _):
+            return start.startDate(in: timeZone).formatted(day) + ", all day"
+        case .timed(let start, let end, _):
+            return start.formatted(day) + ", " + start.formatted(clock) + " – " + end.formatted(clock)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(check.entry.title.isEmpty ? "(No title)" : check.entry.title).fontWeight(.semibold).lineLimit(2)
+                Spacer()
+                Text(Self.when(check.entry.time)).foregroundStyle(.secondary)
+            }
+            Text(explanation).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button(remainingIsCopy ? "Delete the Copy" : "Delete the Original", role: .destructive) { decide(.delete) }
+                Button(remainingIsCopy ? "Keep the Copy" : "Keep the Original") { decide(.keep) }
+                Spacer()
+            }
+            .disabled(disabled)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
 struct SyncTab: View {
     @EnvironmentObject private var coordinator: SyncCoordinator
     @State private var previewReport: SyncReport?
     @State private var previewing = false
+    @State private var checkError: String?
+    @State private var confirmingAllCopies = false
 
     private let intervals = [1, 2, 5, 10, 15, 30, 60]
 
+    /// The newer of the last preview and the last real run, so that a sync, manual or automatic, is
+    /// never hidden behind an older preview.
+    private var shownReport: SyncReport? {
+        guard let preview = previewReport else { return coordinator.lastReport }
+        guard let last = coordinator.lastReport else { return preview }
+        return last.started > preview.started ? last : preview
+    }
+
+    /// Linked calendars that only start with a manual sync.
+    private var waitingCalendars: [String] {
+        coordinator.activeLinkedCalendars.filter { !$0.confirmed }.map(\.appleCalendarName)
+    }
+
+    private static func time(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+
     var body: some View {
         Form {
-            Section("Directions") {
-                Toggle("Copy Microsoft 365 events into Google", isOn: coordinator.binding(\.sync.aToB.enabled))
-                Toggle("Copy Google events into Microsoft 365", isOn: coordinator.binding(\.sync.bToA.enabled))
+            if !coordinator.deletionChecks.isEmpty {
+                Section {
+                    ForEach(coordinator.deletionChecks) { check in
+                        DeletionCheckRow(check: check, disabled: coordinator.isSyncing) { decision in
+                            Task { checkError = await coordinator.decide(check, decision) }
+                        }
+                    }
+                    // A deleted series leaves one line per date. Copies can go in one step, originals never.
+                    let copies = coordinator.deletionChecks.filter { $0.entry.kind == .originalGone }
+                    if copies.count > 1 {
+                        Button("Delete All \(copies.count) Copies…") { confirmingAllCopies = true }
+                            .disabled(coordinator.isSyncing)
+                            .confirmationDialog("Delete the \(copies.count) copies whose originals are gone?", isPresented: $confirmingAllCopies) {
+                                Button("Delete \(copies.count) Copies", role: .destructive) {
+                                    Task { checkError = await coordinator.decide(copies, .delete) }
+                                }
+                            } message: {
+                                Text("No original is deleted by this.")
+                            }
+                    }
+                    if let checkError {
+                        Text(checkError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    }
+                } header: {
+                    Text("Deleted events waiting for your check")
+                } footer: {
+                    Text("One event of a pair was deleted. The other one stays exactly as it is until you choose. A kept event stays in its calendar and is no longer synced. Everything else keeps syncing meanwhile.")
+                }
             }
             Section("Schedule") {
                 Picker("Sync every", selection: coordinator.binding(\.intervalMinutes)) {
@@ -205,17 +548,26 @@ struct SyncTab: View {
                 Picker("When both sides were edited", selection: coordinator.binding(\.sync.conflictPolicy)) {
                     ForEach(ConflictPolicy.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                Picker("When an original is deleted", selection: coordinator.binding(\.sync.originDeletionPolicy)) {
+                    ForEach(OriginDeletionPolicy.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
                 Picker("When a synced copy is deleted", selection: coordinator.binding(\.sync.copyDeletionPolicy)) {
                     ForEach(CopyDeletionPolicy.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                Text("With Ask me, the other event stays where it is, and the question appears at the top of this tab. A meeting with other people is never deleted.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Double-check before deleting a copy (recommended)", isOn: coordinator.binding(\.sync.verifyDeletions))
                 Toggle("Remove stray copies whose original no longer exists", isOn: coordinator.binding(\.sync.cleanUpOrphans))
                 Toggle("Allow mass deletion (disables the safety stop)", isOn: coordinator.binding(\.sync.allowMassDeletion))
             }
             Section("Run") {
                 HStack {
-                    Button("Sync Now") { Task { await coordinator.syncNow() } }
-                        .disabled(coordinator.isSyncing || !coordinator.isReadyToSync)
+                    Button("Sync Now") {
+                        // The result shown below must be this run's, not an earlier preview's.
+                        previewReport = nil
+                        Task { await coordinator.syncNow() }
+                    }
+                    .disabled(coordinator.isSyncing || !coordinator.isReadyToSync)
                     Button("Preview (dry run)") {
                         previewing = true
                         Task { previewReport = await coordinator.syncNow(dryRun: true); previewing = false }
@@ -226,19 +578,32 @@ struct SyncTab: View {
                 }
                 if !coordinator.isReadyToSync {
                     ForEach(coordinator.setupProblems, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                } else if !coordinator.config.setupConfirmed {
+                    Text("Nothing is written until you press Sync Now. After that, syncing runs automatically. Check Preview and the Content & Privacy tab first. Events that are already on the other calendar are left alone.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !waitingCalendars.isEmpty {
+                    Text("Waiting for your next Sync Now: \(waitingCalendars.joined(separator: ", ")). Automatic sync leaves a calendar out until then, so check Preview first.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if let r = previewReport ?? coordinator.lastReport {
+                if let r = shownReport {
+                    Text(r.dryRun ? "Preview from \(Self.time(r.started)). Nothing was changed." : "Synced at \(Self.time(r.started)).")
+                        .font(.caption).foregroundStyle(.secondary)
                     Text(r.summaryLine).font(.callout)
+                    if r.parts.count > 1 {
+                        ForEach(r.parts, id: \.self) { Text($0).font(.caption) }
+                    }
                     if !r.actions.isEmpty {
+                        // What gets written comes first, what is left alone after it.
+                        let ordered = r.actions.filter { !$0.hasPrefix("Leave alone") } + r.actions.filter { $0.hasPrefix("Leave alone") }
                         ScrollView {
                             VStack(alignment: .leading, spacing: 2) {
-                                ForEach(Array(r.actions.prefix(200).enumerated()), id: \.offset) { _, a in
+                                ForEach(Array(ordered.prefix(500).enumerated()), id: \.offset) { _, a in
                                     Text(a).font(.caption.monospaced()).textSelection(.enabled)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(height: 120)
+                        .frame(height: 240)
                     }
                     ForEach(Array(r.issues.prefix(10).enumerated()), id: \.offset) { _, i in
                         Text("\(i.subject): \(i.message)").font(.caption).foregroundStyle(.red).textSelection(.enabled)
@@ -254,77 +619,137 @@ struct SyncTab: View {
 
 struct PrivacyTab: View {
     @EnvironmentObject private var coordinator: SyncCoordinator
-    @State private var side: Side = .a
+    @State private var pairId: String
+    @State private var intoWork: Bool
+
+    init(pairId: String = SyncCoordinator.mainPairId, intoWork: Bool = false) {
+        _pairId = State(initialValue: pairId)
+        _intoWork = State(initialValue: intoWork)
+    }
 
     var body: some View {
+        let config = coordinator.config
+        let linked = coordinator.supportsLinkedCalendars ? config.linked : []
+        let row = linked.first { $0.id == pairId }
+        let pair = row?.id ?? SyncCoordinator.mainPairId
+        let name = row?.appleCalendarName ?? "Google"
         VStack(spacing: 0) {
-            Picker("", selection: $side) {
-                Text("Microsoft 365 → Google").tag(Side.a)
-                Text("Google → Microsoft 365").tag(Side.b)
+            if !linked.isEmpty {
+                Picker("Calendar", selection: $pairId) {
+                    Text(config.google.appleCalendarName ?? config.google.calendarName ?? "Google calendar").tag(SyncCoordinator.mainPairId)
+                    ForEach(linked) { Text($0.appleCalendarName).tag($0.id) }
+                }
+                .padding([.horizontal, .top])
+            }
+            Picker("", selection: $intoWork) {
+                Text("Work → \(name)").tag(false)
+                Text("\(name) → Work").tag(true)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .padding([.horizontal, .top])
-            DirectionForm(keyPath: coordinator.directionKeyPath(side))
-                .id(side)
+            DirectionForm(pairId: pair, intoWork: intoWork,
+                          originUsesAppleCalendar: row != nil || (intoWork ? config.google.connection : config.microsoft.connection) == .appleCalendar,
+                          copyUsesAppleCalendar: row != nil || (intoWork ? config.microsoft.connection : config.google.connection) == .appleCalendar,
+                          originReadOnly: intoWork && row?.readOnly == true)
+                .id("\(pair)-\(intoWork)")
+        }
+        .onChange(of: pairId) { _, selected in
+            // Open on the direction that is in use for that calendar.
+            let into = coordinator.directionOptions(pairId: selected, intoWork: true).enabled
+            let out = coordinator.directionOptions(pairId: selected, intoWork: false).enabled
+            if into != out { intoWork = into }
         }
     }
 }
 
+/// The settings of one direction of one calendar pair.
 struct DirectionForm: View {
     @EnvironmentObject private var coordinator: SyncCoordinator
-    let keyPath: WritableKeyPath<AppConfig, DirectionOptions>
+    let pairId: String
+    let intoWork: Bool
+    let originUsesAppleCalendar: Bool
+    let copyUsesAppleCalendar: Bool
+    /// The originals are in a calendar that cannot be written to.
+    let originReadOnly: Bool
 
-    private var options: DirectionOptions { coordinator.config[keyPath: keyPath] }
+    private var options: DirectionOptions { coordinator.directionOptions(pairId: pairId, intoWork: intoWork) }
+
+    private func update(_ change: (inout DirectionOptions) -> Void) {
+        coordinator.updateDirectionOptions(pairId: pairId, intoWork: intoWork, change)
+    }
 
     private func bind<T: Equatable>(_ kp: WritableKeyPath<DirectionOptions, T>) -> Binding<T> {
-        coordinator.binding(keyPath.appending(path: kp))
+        Binding(get: { options[keyPath: kp] }, set: { value in update { $0[keyPath: kp] = value } })
     }
 
     var body: some View {
         Form {
+            if !options.enabled {
+                Section {
+                    Label("Nothing is copied in this direction. It is switched off for this calendar on the Calendars tab.", systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section("What the copy shows") {
                 Picker("Title", selection: Binding(
                     get: { options.titleMode.kind },
-                    set: { kind in coordinator.updateConfig { $0[keyPath: keyPath].titleMode = TitleMode.make(kind: kind, text: options.titleMode.text) } })) {
+                    set: { kind in update { $0.titleMode = TitleMode.make(kind: kind, text: options.titleMode.text) } })) {
                     ForEach(TitleModeKind.allCases) { Text($0.label).tag($0) }
                 }
                 if options.titleMode.kind != .verbatim {
                     TextField(options.titleMode.kind == .fixed ? "Text shown instead of the title" : "Prefix", text: Binding(
                         get: { options.titleMode.text },
-                        set: { t in coordinator.updateConfig { $0[keyPath: keyPath].titleMode = TitleMode.make(kind: options.titleMode.kind, text: t) } }))
+                        set: { text in update { $0.titleMode = TitleMode.make(kind: options.titleMode.kind, text: text) } }))
                         .textFieldStyle(.roundedBorder)
                 }
                 Toggle("Copy description / notes", isOn: bind(\.copyDescription))
                 Toggle("Copy location", isOn: bind(\.copyLocation))
                 Toggle("List organizer and attendees in the description", isOn: bind(\.appendAttendees))
                 Toggle("Add a link to the original event", isOn: bind(\.appendOriginLink))
+                    .disabled(originUsesAppleCalendar)
                 Toggle("Copy free/busy status (otherwise always busy)", isOn: bind(\.copyAvailability))
                 Toggle("Mark copies as private", isOn: bind(\.markPrivate))
+                    .disabled(copyUsesAppleCalendar)
+                if copyUsesAppleCalendar {
+                    Text("Apple Calendar cannot mark events as private. Anyone who can read this calendar can read what the copy shows, so use a fixed title if that matters.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Picker("Reminders", selection: Binding(
                     get: { options.reminders.kind },
-                    set: { kind in coordinator.updateConfig { $0[keyPath: keyPath].reminders = ReminderMode.make(kind: kind, minutes: options.reminders.minutes) } })) {
+                    set: { kind in update { $0.reminders = ReminderMode.make(kind: kind, minutes: options.reminders.minutes) } })) {
                     ForEach(ReminderKind.allCases) { Text($0.label).tag($0) }
                 }
                 if options.reminders.kind == .fixed {
                     Stepper("\(options.reminders.minutes) minutes before", value: Binding(
                         get: { options.reminders.minutes },
-                        set: { m in coordinator.updateConfig { $0[keyPath: keyPath].reminders = .fixed(minutes: m) } }), in: 0...1440, step: 5)
+                        set: { minutes in update { $0.reminders = .fixed(minutes: minutes) } }), in: 0...1440, step: 5)
                 }
             }
             Section("Which events are copied") {
                 Toggle("Skip events marked private / confidential", isOn: bind(\.skipPrivate))
+                    .disabled(originUsesAppleCalendar)
+                if originUsesAppleCalendar {
+                    Text("Apple Calendar does not report which events are private, so they are copied like any other event. Use a fixed title, or skip them by title below.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Skip events that show as free", isOn: bind(\.skipFree))
                 Toggle("Skip all-day events", isOn: bind(\.skipAllDay))
                 Toggle("Skip meetings I declined", isOn: bind(\.skipDeclined))
                 Toggle("Skip meetings I have not accepted yet", isOn: bind(\.skipTentative))
                 TextField("Skip titles matching this regular expression", text: Binding(
                     get: { options.ignoreTitlePattern ?? "" },
-                    set: { t in coordinator.updateConfig { $0[keyPath: keyPath].ignoreTitlePattern = t.isEmpty ? nil : t } }))
+                    set: { text in update { $0.ignoreTitlePattern = text.isEmpty ? nil : text } }))
                     .textFieldStyle(.roundedBorder)
             }
             Section("Editing copies") {
                 Toggle("Edits made on the copy are written back to the original", isOn: bind(\.allowEditsOnCopy))
-                Text("Only fields that are mirrored verbatim can flow back (time always; title, location, description and free/busy when they are copied unchanged). Other edits on a copy are reverted.")
+                    .disabled(originReadOnly)
+                Text(originReadOnly
+                     ? "The originals are in a read-only calendar, so an edit on a copy is undone on the next sync."
+                     : options.allowEditsOnCopy
+                     ? "The time flows back, as do the title and location when the copy shows them unchanged. A meeting with other people is never changed, so nobody gets an email: its copy is put back instead. Changes to a copy's notes are ignored."
+                     : "Off: CalendarSync never changes the originals. If you edit a copy, the edit is undone on the next sync, so make changes in the original.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -392,6 +817,8 @@ struct AdvancedTab: View {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var launchError: String?
     @State private var confirmReset = false
+    @State private var confirmRemove = false
+    @State private var removeResult: String?
 
     var body: some View {
         Form {
@@ -426,11 +853,26 @@ struct AdvancedTab: View {
                 }
             }
             Section("Maintenance") {
+                Button("Remove All Copies…", role: .destructive) { confirmRemove = true }
+                    .disabled(coordinator.isSyncing)
+                    .confirmationDialog("Delete every copy CalendarSync made?", isPresented: $confirmRemove) {
+                        Button("Remove All Copies", role: .destructive) {
+                            Task {
+                                let r = await coordinator.removeAllCopies()
+                                removeResult = r.map { $0.fatalError ?? $0.issues.first?.message ?? "\($0.deleted) copies removed. Automatic sync is waiting for your next Sync Now." }
+                            }
+                        }
+                    } message: {
+                        Text("Copies are deleted from every calendar that takes part in the sync. Your own events are not touched. Automatic sync then waits until you press Sync Now again, and you can choose other calendars.")
+                    }
+                if let removeResult {
+                    Text(removeResult).font(.caption).foregroundStyle(.secondary)
+                }
                 Button("Reset Sync State…", role: .destructive) { confirmReset = true }
                     .confirmationDialog("Forget all pairings between events?", isPresented: $confirmReset) {
                         Button("Reset", role: .destructive) { try? coordinator.resetState() }
                     } message: {
-                        Text("Existing copies stay in both calendars and are re-linked on the next sync using the tags stored on them. Nothing is deleted.")
+                        Text("Existing copies stay in the calendars and are re-linked on the next sync using the markers stored on them. Nothing is deleted. To switch to other calendars, use Remove All Copies instead.")
                     }
             }
         }

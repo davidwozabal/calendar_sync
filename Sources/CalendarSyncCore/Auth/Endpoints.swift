@@ -26,7 +26,7 @@ public enum OAuthEndpoints {
             revocationEndpoint: URL(string: "https://oauth2.googleapis.com/revoke")!,
             clientId: clientId,
             clientSecret: clientSecret,
-            scopes: ["https://www.googleapis.com/auth/calendar.readonly", "https://www.googleapis.com/auth/calendar.events"],
+            scopes: ["https://www.googleapis.com/auth/calendar.events", "https://www.googleapis.com/auth/calendar.calendarlist.readonly"],
             redirectHost: "127.0.0.1",
             extraAuthorizationParameters: ["access_type": "offline", "prompt": "consent", "include_granted_scopes": "true"]
         )

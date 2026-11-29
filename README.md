@@ -1,23 +1,36 @@
 # CalendarSync for macOS
 
-A small, free, native macOS menu bar app that keeps a **Microsoft 365 / Exchange Online
-calendar** and a **Google Calendar** in sync, in both directions, every few minutes.
-Everything runs locally on your Mac: no third-party cloud service ever sees your events.
+A small, free, native macOS menu bar app that keeps a **work calendar on Microsoft 365 / Exchange**
+and a **Google Calendar** in sync, in both directions, every few minutes. Everything runs locally on
+your Mac: no third-party service ever sees your events.
 
 ```
-Microsoft 365 (Graph API)  ⇄  CalendarSync.app  ⇄  Google Calendar (API v3)
+Exchange  ⇄  Apple Calendar's accounts  ⇄  CalendarSync.app  ⇄  Apple Calendar's accounts  ⇄  Google
 ```
 
-- Two-way: work events appear in your Google calendar, personal events block time in
-  Outlook. Each direction can be switched off or configured on its own.
-- Privacy controls per direction: show the real title or just "Busy", copy or drop the
-  description, location, organizer/attendee names, reminders; mark copies private; skip
-  private, free, all-day, declined or pattern-matched events.
-- Edits on a copy flow back to the original (for fields that are mirrored verbatim);
-  deletions are handled safely (double-checked, mass-deletion stop, orphan clean-up).
+- **No developer registration.** CalendarSync works with the accounts you already have under
+  System Settings, Internet Accounts. Direct connections through Microsoft Graph and the Google
+  Calendar API remain available for setups where those are allowed.
+- Two-way: work events appear in your Google calendar, personal events block time at work. Each
+  direction can be switched off or configured on its own.
+- Privacy controls per direction: show the real title or just "Busy", copy or drop the description
+  and location, list attendees as text, skip free, all-day, declined or pattern-matched events.
+- **Real two-way editing.** Edit a copy and the change goes to the original: its time, and its title and
+  location when the copy shows them. A meeting with other people is never changed, so nobody gets an
+  e-mail: its copy is put back instead.
+- **Nothing is deleted behind your back.** When one event of a pair is deleted, the other one stays, and
+  the app asks: delete it as well, or keep it. Everything else keeps syncing meanwhile.
+- **Several calendars, each with its own direction.** Besides the main Google calendar, any number of
+  calendars can sync with the work calendar: both ways, or into the work calendar only, for example a
+  family calendar whose events you want to see at work without your meetings appearing in it. An edit
+  on such a copy can still go back to the family calendar. A copy never travels on to a third calendar.
 - Copies never carry attendees, so **no invitation e-mails are ever sent**.
-- Menu bar app with a Settings window, "Sync now", pause, launch at login; plus a
-  `calsync` command-line tool that shares the same configuration.
+- **It only copies what is not there yet.** Events already on the other calendar, or in another calendar
+  of that account, are left alone, also when a title differs slightly. One title at two times on one day
+  counts as two events. **A copy is never copied back.** The preview lists what is left alone.
+- Safe by design: nothing is written before your first manual sync, deletions are double-checked, mass
+  deletions and unusual waves of new or edited copies stop the sync, and one button removes every copy again.
+- Menu bar app with a Settings window, "Sync now", pause, launch at login.
 - No Xcode needed: builds with the Command Line Tools (`make install`).
 
 ## Why this exists
@@ -35,13 +48,7 @@ uses (EWS) on 1 October 2026. The full survey with sources is in
 
 - macOS 14 Sonoma or newer (built and tested on macOS 27).
 - Xcode **Command Line Tools** (`xcode-select --install`). Xcode itself is not required.
-- A Microsoft 365 / Exchange Online mailbox and a Google account.
-- Two free developer registrations that you create once (about 5 minutes each):
-  - a **Microsoft Entra app registration** → [docs/SETUP-microsoft.md](docs/SETUP-microsoft.md)
-  - a **Google Cloud OAuth client** → [docs/SETUP-google.md](docs/SETUP-google.md)
-
-  Shipping someone else's client IDs would be fragile and against both vendors' terms,
-  and this way the app only ever talks to the two vendors with credentials you own.
+- Your work and Google accounts added under System Settings, Internet Accounts.
 
 ## Build and install
 
@@ -54,57 +61,76 @@ Other targets: `make app` (build only), `make run`, `make test`, `make uninstall
 The app is signed with an ad-hoc signature; because it is built on your own machine,
 Gatekeeper does not quarantine it.
 
-Optional: `ln -s /Applications/CalendarSync.app/Contents/MacOS/calsync /usr/local/bin/calsync`
-
 ## First-time setup
 
-1. Launch CalendarSync. The Settings window opens automatically on the first run
-   (later: click the calendar icon in the menu bar → *Settings…*).
-2. **Accounts** tab: paste the Microsoft application (client) ID and your tenant
-   (or `common`), then *Sign In…*. Paste the Google client ID and secret, *Sign In…*.
-   Both sign-ins open your browser and return to the app through a local redirect.
-3. **Calendars** tab: pick the calendar on each side. Your main calendars are fine.
-4. **Sync** tab: choose the interval (default 10 min), the window (default 7 days back,
-   60 days ahead), and the direction(s).
-5. **Content & Privacy** tab: decide per direction what the copies show. A typical setup:
-   Microsoft → Google with full details, Google → Microsoft as "Busy" without details.
-6. Click **Preview (dry run)** to see what would happen, then **Sync Now**.
-7. **Advanced** tab: enable *Launch at login*.
+Follow [docs/SETUP-apple-calendar.md](docs/SETUP-apple-calendar.md). In short: add both accounts to
+macOS, allow CalendarSync to access your calendars, pick the two calendars, check the preview, and
+press **Sync Now**. Automatic syncing starts after that first manual sync.
+
+If you prefer direct API connections, see [docs/SETUP-microsoft.md](docs/SETUP-microsoft.md) and
+[docs/SETUP-google.md](docs/SETUP-google.md). Each side can use a different connection.
 
 ## How it works
 
-Every event you create is an *origin*; the app creates exactly one *copy* of it on the
-other side and stamps the copy with a tag (a single-value extended property on Microsoft
-Graph, private extended properties on Google). The tag is what makes the sync safe:
+Every event you create is an *origin*; the app creates exactly one *copy* of it on the other side
+and stamps the copy with a tag. Through Apple Calendar the tag is a short line at the end of the
+copy's notes; through the direct APIs it is hidden metadata. The tag is what makes the sync safe:
 
 - Copies are never treated as origins, so there are no copies of copies and no loops.
-- If the local database is lost, copies are recognised by their tags and re-linked
-  instead of being duplicated; duplicates left behind by a crash are removed.
-- Copies carry no attendees and are written with notifications disabled, so neither
-  Exchange nor Google sends invitations or cancellations.
+- If the local database is lost, copies are recognised by their tags and re-linked instead of being
+  duplicated; duplicates left behind by a crash are removed.
+- Copies carry no attendees, so neither Exchange nor Google sends invitations or cancellations.
 
-For each pair the app remembers a *fingerprint* of both sides as of the last write.
-Comparing fingerprints (not timestamps or ETags, which both services bump for irrelevant
-reasons) tells it whether the origin changed, the copy was edited, or both. Edited copies
-are written back to the origin for fields that are mirrored verbatim (time always; title,
-location, description, free/busy if copied unchanged); other edits are reverted so the
-copy keeps matching the origin.
+For each pair the app remembers a *fingerprint* of both sides as of the last write. Comparing
+fingerprints, not timestamps, tells it whether the origin changed, the copy was edited, or both. A
+copy's time flows back to the origin, and so do its title and location when those are copied unchanged.
+A field the copy does not show cannot flow back, so a title typed on a "Busy" copy is undone. A meeting
+with other people is never changed, because that would email them. Changes to a copy's notes are always
+ignored, since servers reformat notes on their own. "Edits made on the copy are written back" switches
+all of this off for one direction, and then an edit on a copy is undone on the next sync. Automatic sync
+stops writing back if more than 10 copies look edited at once, because that points to a server or another
+tool rather than to you. A manual Sync Now has no such limit.
 
-Recurring series are synced instance by instance within the window: Graph's
-`calendarView` and Google's `singleEvents=true` expand series for us, so exceptions and
-cancelled occurrences need no special handling. Edits to a whole series on the *copy*
-side are therefore not possible (each copy is a single event); edit series at the origin.
+Before creating a copy the app looks for the same event on the destination, in the synced calendar and
+in the other calendars of that account. It counts as already there with the same time or the same start
+and a similar title. Such events stay out of the sync for good, and so does a whole series if both are
+part of one. An event with an unrelated title at the same time is copied, because that is simply a clash
+in your schedule, and so is one with the same title at another time of the day.
 
-Deletions: when an origin disappears from the listing the app fetches it by id before
-deleting the copy, leaves pairs alone that merely slid out of the window, and refuses to
-delete when most synced events vanish at once (wrong calendar selected, API hiccup).
-When *you* delete a copy, the default is to re-create it; you can instead choose to
-delete the original or to stop syncing that event.
+Every linked calendar forms a pair of its own with the work calendar, with its own state file and its
+own marker on its copies. To every other pair those copies are neither events to copy on nor copies to
+clean up, so an event only ever travels one step, from its own calendar to the calendars linked with
+it. An event that two linked calendars both hold appears once in the work calendar. A pair's state is
+tied to its calendars: once copies exist, another calendar can only be chosen after removing them.
 
-Files: `~/Library/Application Support/CalendarSync/` holds `config.json`, `state.json`
-(the pair table) and `calendarsync.log`. OAuth tokens are stored in the login keychain.
+Ids are not trusted to stay the same, because Apple Calendar can assign a new one once the server has
+accepted an event. A copy is re-found through its tag, and an origin through its time and title,
+before anything is treated as deleted.
+
+Recurring series are synced instance by instance within the window, so exceptions and cancelled
+occurrences need no special handling. Each copy is a single event, so a whole series can only be
+edited at its origin.
+
+Deletions: when one event of a pair is gone, the app looks it up directly, leaves pairs alone that
+merely slid out of the window, and stops with a warning when most synced events vanish at once. If
+the event really was deleted, the other one stays and a line appears at the top of the Sync tab, while
+the menu bar icon shows a minus sign. There you choose per event: delete the other one too, or keep
+it. A kept event stays in its calendar for good and is no longer synced, also when all copies are
+removed later. Nothing happens to it before you choose, and a question disappears by itself if the
+missing event comes back or the date has passed. A meeting with other people is never deleted, and
+an original that was only moved out of the synced days loses its copy without a question, because the
+copy returns when its date comes into range. Under **Settings, Sync, Conflicts and deletions** you can
+have copies of deleted originals removed without asking, and choose what happens to the original of a
+deleted copy: ask, re-create the copy, delete the original, or stop syncing that event.
+
+Files: `~/Library/Application Support/CalendarSync/` holds `config.json`, `state.json` (the pair
+table) and `calendarsync.log`. OAuth tokens for direct connections are stored in the login keychain.
+To try a new build on a copy of these files, start it with `CALENDARSYNC_HOME` set to the copy's folder.
 
 ## Command line
+
+The `calsync` tool shares its configuration with the app. macOS grants calendar access per app, so
+the Apple Calendar connection only works from the menu bar app; `calsync` is for direct connections.
 
 ```
 calsync status
@@ -121,22 +147,19 @@ calsync run                      # foreground scheduler, Ctrl-C to stop
 
 ## Limitations and known issues
 
-- **Microsoft consent.** Many organisations do not let users consent to calendar
-  permissions for apps on their own. If sign-in ends with "Need admin approval", an
-  administrator has to grant consent for your app registration once (the setup guide
-  explains what to ask for). Exchange **on-premises** mailboxes are not supported
-  (Graph is Exchange Online only; EWS would be needed).
-- **Google "unverified app" screen.** Your own OAuth client is not verified by Google;
-  during sign-in click *Advanced → Go to CalendarSync*. Keep the consent screen
-  *published*, otherwise Google expires the sign-in after seven days.
-- Series are copied as individual events (see above). Changing a series on the origin
-  side works fine; the copies follow instance by instance.
-- Time zones: copies are written in UTC and display correctly everywhere, but Outlook
-  shows "UTC" as the event's time zone in the details pane.
-- The app polls; there are no push notifications (both vendors require a public HTTPS
-  endpoint for those). One minute is the shortest interval.
-- After rebuilding the app, macOS may ask once whether the new build may use the saved
-  tokens in the keychain (ad-hoc signatures change with every build). Click *Always Allow*.
+- **The Apple Calendar connection depends on EWS** until Apple ships Microsoft Graph support, and
+  CalendarSync cannot detect when Apple Calendar has stopped updating. See the setup guide.
+- **Private events** cannot be detected or created through Apple Calendar. Use a fixed title for
+  copies, or a title filter, where that matters.
+- **Direct connection to Microsoft.** Many organisations do not let users consent to calendar
+  permissions, and some block sign-in from devices they do not manage. See
+  [docs/SETUP-microsoft.md](docs/SETUP-microsoft.md). Exchange **on-premises** is only reachable
+  through Apple Calendar.
+- Series are copied as individual events. Changing a series at the origin works fine; the copies
+  follow instance by instance.
+- The app polls. One minute is the shortest interval.
+- After rebuilding the app, macOS asks for calendar access again, because ad-hoc signatures change
+  with every build.
 
 ## Project layout
 

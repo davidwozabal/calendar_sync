@@ -28,13 +28,21 @@ public struct CalendarInfo: Identifiable, Hashable, Codable, Sendable {
     public var isPrimary: Bool
     public var canWrite: Bool
     public var colorHex: String?
+    /// The account the calendar belongs to, when one provider serves several accounts.
+    public var accountName: String?
 
-    public init(id: String, name: String, isPrimary: Bool, canWrite: Bool, colorHex: String? = nil) {
+    public init(id: String, name: String, isPrimary: Bool, canWrite: Bool, colorHex: String? = nil, accountName: String? = nil) {
         self.id = id
         self.name = name
         self.isPrimary = isPrimary
         self.canWrite = canWrite
         self.colorHex = colorHex
+        self.accountName = accountName
+    }
+
+    /// Text for pickers, e.g. "name@example.org – Calendar (read only)".
+    public var pickerLabel: String {
+        (accountName.map { $0 + " – " } ?? "") + name + (canWrite ? "" : " (read only)")
     }
 }
 
@@ -68,4 +76,15 @@ public protocol CalendarProvider: AnyObject, Sendable {
     func updateEvent(id: String, with event: SyncEvent, fields: Set<CopyField>) async throws -> SyncEvent
     /// Deleting an already-deleted event must not throw.
     func deleteEvent(id: String) async throws
+    /// Events in the account's other calendars. An event the user already has in one of those
+    /// counts as already there, even though it is not in the calendar being synced.
+    func relatedEvents(in window: DateInterval) async throws -> [SyncEvent]
+    /// `event` as this calendar will really store it. A value the calendar cannot represent
+    /// must not count as a difference, or the engine would rewrite that copy on every run.
+    func storedForm(of event: SyncEvent) -> SyncEvent
+}
+
+public extension CalendarProvider {
+    func relatedEvents(in window: DateInterval) async throws -> [SyncEvent] { [] }
+    func storedForm(of event: SyncEvent) -> SyncEvent { event }
 }

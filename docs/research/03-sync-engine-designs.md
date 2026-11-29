@@ -2,8 +2,8 @@
 
 Research date: 2026-11-04. Sources were read via the GitHub raw endpoints, the projects' documentation sites, and the Microsoft Graph / Google Calendar API reference. Where a statement is an inference rather than something the source states, it is marked *(inferred)*.
 
-Downloaded source snippets used for verbatim quotes are kept in
-`/private/tmp/claude-501/-Users-davidwozabal-git-calendar-sync/d7c7d07d-74c3-4ec3-9c33-f72d8a16b85c/scratchpad/research/src/`.
+Downloaded source snippets used for verbatim quotes were kept in a temporary folder and are not
+part of this repository.
 
 Table of contents
 

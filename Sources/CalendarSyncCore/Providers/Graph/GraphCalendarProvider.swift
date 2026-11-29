@@ -109,6 +109,13 @@ public final class GraphCalendarProvider: CalendarProvider, @unchecked Sendable 
     public func deleteEvent(id: String) async throws {
         _ = try await http.delete(GraphAccount.baseURL.appendingPathComponent("me/events/\(id)"))
     }
+
+    /// Exchange events hold a single reminder.
+    public func storedForm(of event: SyncEvent) -> SyncEvent {
+        var e = event
+        if let earliest = e.reminderMinutes.min() { e.reminderMinutes = [earliest] }
+        return e
+    }
 }
 
 /// Conversions between Graph event JSON and `SyncEvent`.

@@ -16,8 +16,20 @@ public enum ReminderMode: Hashable, Codable, Sendable {
     case fixed(minutes: Int)
 }
 
+/// What to do when an original is deleted and its copy is still there.
+public enum OriginDeletionPolicy: String, Codable, Sendable, CaseIterable {
+    /// Leave the copy where it is and put the decision to the user; see `PendingDeletion`.
+    case ask
+    /// Delete the copy.
+    case deleteCopy
+}
+
 /// What to do when the user deletes a copy that this app created.
 public enum CopyDeletionPolicy: String, Codable, Sendable, CaseIterable {
+    /// Leave the original where it is and put the decision to the user; see `PendingDeletion`.
+    /// A meeting with other people is never deleted, so for one there is nothing to ask: it stays
+    /// and is no longer synced.
+    case ask
     /// Treat the copy as a mirror and create it again (safe default).
     case recreateCopy
     /// Propagate the deletion to the origin calendar.
@@ -92,6 +104,7 @@ public struct SyncOptions: Hashable, Codable, Sendable {
     /// Settings for copies of B-events created on A.
     public var bToA = DirectionOptions()
     public var conflictPolicy: ConflictPolicy = .latestWins
+    public var originDeletionPolicy: OriginDeletionPolicy = .deleteCopy
     public var copyDeletionPolicy: CopyDeletionPolicy = .recreateCopy
     /// Before deleting a copy because its origin vanished from the listing, fetch the
     /// origin by id to make sure it is really gone (and not just outside the window).
@@ -107,8 +120,65 @@ public struct SyncOptions: Hashable, Codable, Sendable {
     public var allowMassDeletion: Bool = false
     public var massDeletionMinimumCount: Int = 5
     public var massDeletionFraction: Double = 0.5
+    /// Set for automatic runs: more new copies than this in one direction stops that direction until
+    /// the user has looked. Normally only a few events appear between two runs, so a sudden wave
+    /// points to a problem, such as another tool feeding events in. A manual sync has no limit.
+    public var createLimit: Int? = nil
+    /// Set for automatic runs: more edited copies than this in one direction stops writing them back
+    /// until the user has looked. A person edits a few events at a time, so a wave of them points to a
+    /// server or a time zone change rewriting the copies, which must not reach the originals.
+    public var writeBackLimit: Int? = nil
 
     public init() {}
+
+    /// Settings saved by an earlier version lack the newer keys. A missing key takes its default;
+    /// failing instead would make the app fall back to an empty configuration.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        window = try c.decodeIfPresent(SyncWindow.self, forKey: .window) ?? window
+        aToB = try c.decodeIfPresent(DirectionOptions.self, forKey: .aToB) ?? aToB
+        bToA = try c.decodeIfPresent(DirectionOptions.self, forKey: .bToA) ?? bToA
+        conflictPolicy = try c.decodeIfPresent(ConflictPolicy.self, forKey: .conflictPolicy) ?? conflictPolicy
+        originDeletionPolicy = try c.decodeIfPresent(OriginDeletionPolicy.self, forKey: .originDeletionPolicy) ?? originDeletionPolicy
+        copyDeletionPolicy = try c.decodeIfPresent(CopyDeletionPolicy.self, forKey: .copyDeletionPolicy) ?? copyDeletionPolicy
+        verifyDeletions = try c.decodeIfPresent(Bool.self, forKey: .verifyDeletions) ?? verifyDeletions
+        cleanUpOrphans = try c.decodeIfPresent(Bool.self, forKey: .cleanUpOrphans) ?? cleanUpOrphans
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? dryRun
+        allowMassDeletion = try c.decodeIfPresent(Bool.self, forKey: .allowMassDeletion) ?? allowMassDeletion
+        massDeletionMinimumCount = try c.decodeIfPresent(Int.self, forKey: .massDeletionMinimumCount) ?? massDeletionMinimumCount
+        massDeletionFraction = try c.decodeIfPresent(Double.self, forKey: .massDeletionFraction) ?? massDeletionFraction
+        createLimit = try c.decodeIfPresent(Int.self, forKey: .createLimit)
+        writeBackLimit = try c.decodeIfPresent(Int.self, forKey: .writeBackLimit)
+    }
+
+    /// Defaults for a new installation: a real two-way sync. An edit on a copy goes back to the original,
+    /// except that a meeting with other people is never changed, so nobody gets an email. Nothing is
+    /// deleted without the user's say: when one event of a pair is deleted, the other one stays until
+    /// they have decided. Work details are visible in the private calendar,
+    /// while private events only block time in the work calendar, where colleagues may read. Such a
+    /// copy shows nothing but its time, so its time is also all that can flow back from it.
+    public static var recommended: SyncOptions {
+        var o = SyncOptions()
+        o.window = SyncWindow(pastDays: 1, futureDays: 60)
+        o.originDeletionPolicy = .ask
+        o.copyDeletionPolicy = .ask
+        o.bToA.titleMode = .fixed("Busy")
+        o.bToA.copyDescription = false
+        o.bToA.copyLocation = false
+        // An event that shows as free blocks no time, so a "Busy" block for it would only be clutter.
+        o.bToA.skipFree = true
+        return o
+    }
+
+    /// The options for a linked calendar's pair, in which the work calendar is side a and the linked
+    /// calendar side b. Window, policies and safety settings are shared with the main pair.
+    public func forLinkedCalendar(toWork: DirectionOptions, fromWork: DirectionOptions) -> SyncOptions {
+        var o = self
+        o.aToB = fromWork
+        o.bToA = toWork
+        return o
+    }
 
     public func direction(originSide: Side) -> DirectionOptions {
         originSide == .a ? aToB : bToA

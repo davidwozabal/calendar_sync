@@ -8,6 +8,66 @@ public enum CopyField: String, CaseIterable, Hashable, Sendable {
 /// Builds copies from origins and maps edits on copies back to origins.
 public enum Transform {
     public static let descriptionSeparator = "\n\n— — —\n"
+    /// Google cuts descriptions at about 8 KB. Staying below that keeps copies comparable.
+    public static let maxDescriptionLength = 7000
+    /// Differences that can only come from someone editing the copy. Servers rewrite the other
+    /// fields on their own (body formatting, default reminders), so those never count as edits.
+    public static let hardFields: Set<CopyField> = [.title, .time, .location]
+
+    /// The fields this app maintains on a copy under `options`.
+    public static func managedFields(options: DirectionOptions) -> Set<CopyField> {
+        var fields = Set(CopyField.allCases)
+        // "No reminder" means leaving reminders alone: calendars may add their own default ones.
+        if case .none = options.reminders { fields.remove(.reminders) }
+        return fields
+    }
+
+    /// True when two titles probably name the same event: all words of the shorter one appear in the
+    /// longer one ("Canceled: Team meeting"), or most words are shared.
+    public static func similarTitles(_ a: String, _ b: String) -> Bool {
+        func words(_ s: String) -> Set<String> {
+            Set(s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        }
+        let x = words(a), y = words(b)
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        if x.isSubset(of: y) || y.isSubset(of: x) { return true }
+        return Double(x.intersection(y).count) / Double(x.union(y).count) >= 0.6
+    }
+
+    /// The day an event starts on. All-day events have no time zone of their own.
+    public static func startDay(of e: SyncEvent, in timeZone: TimeZone) -> CalendarDay {
+        switch e.time {
+        case .allDay(let start, _): return start
+        case .timed(let start, _, _): return CalendarDay(date: start, in: timeZone)
+        }
+    }
+
+    /// Why `other`, an event the user or another tool put on the destination, counts as the same
+    /// event as `origin`; nil if it does not. The two must start together: a lecture at 10:00 and a
+    /// lecture at 14:00 on one day are two events, however alike their titles are.
+    public static func alreadyThereReason(origin: SyncEvent, other: SyncEvent, timeZone: TimeZone) -> String? {
+        guard origin.time.isAllDay == other.time.isAllDay, startDay(of: origin, in: timeZone) == startDay(of: other, in: timeZone) else { return nil }
+        if origin.time.canonical == other.time.canonical {
+            let sameTitle = Fingerprint.normalizeText(origin.title).lowercased() == Fingerprint.normalizeText(other.title).lowercased()
+            if sameTitle { return "same time and title" }
+            return similarTitles(origin.title, other.title) ? "same time, similar title" : nil
+        }
+        let sameStart = origin.time.isAllDay || origin.time.startInstant == other.time.startInstant
+        return sameStart && similarTitles(origin.title, other.title) ? "same start, similar title" : nil
+    }
+
+    /// True when `event` looks like a copy of `origin` under `options`, whatever the copy's title is
+    /// made from. Catches a copy that lost its tag and its pair, which must never be copied back.
+    public static func looksLikeCopy(_ event: SyncEvent, of origin: SyncEvent, options: DirectionOptions) -> Bool {
+        event.time.canonical == origin.time.canonical
+            && Fingerprint.normalizeText(event.title).lowercased() == Fingerprint.normalizeText(title(for: origin, options: options)).lowercased()
+    }
+
+    /// True when two events look the same to a person: same time, same title.
+    public static func sameSignature(_ a: SyncEvent, _ b: SyncEvent) -> Bool {
+        a.time.canonical == b.time.canonical
+            && Fingerprint.normalizeText(a.title).lowercased() == Fingerprint.normalizeText(b.title).lowercased()
+    }
 
     /// Returns nil when the origin should not be synced at all under `options`.
     public static func filterReason(for origin: SyncEvent, options: DirectionOptions) -> String? {
@@ -54,7 +114,7 @@ public enum Transform {
     static func description(for origin: SyncEvent, options: DirectionOptions) -> String? {
         var parts: [String] = []
         if options.copyDescription, let d = nonEmpty(origin.description) {
-            parts.append(d)
+            parts.append(d.count > maxDescriptionLength ? String(d.prefix(maxDescriptionLength)) + "…" : d)
         }
         var extras: [String] = []
         if options.appendAttendees {
@@ -91,14 +151,13 @@ public enum Transform {
         return diff
     }
 
-    /// Fields whose edits on the copy can be written back to the origin verbatim.
+    /// Fields whose edits on the copy can be written back to the origin verbatim. Descriptions
+    /// never flow back: a copy holds plain text, so writing it back would flatten a formatted body.
     public static func backPropagatableFields(options: DirectionOptions) -> Set<CopyField> {
         guard options.allowEditsOnCopy else { return [] }
         var fields: Set<CopyField> = [.time]
         if options.titleMode == .verbatim { fields.insert(.title) }
         if options.copyLocation { fields.insert(.location) }
-        if options.copyDescription && !options.appendAttendees && !options.appendOriginLink { fields.insert(.description) }
-        if options.copyAvailability { fields.insert(.availability) }
         return fields
     }
 
