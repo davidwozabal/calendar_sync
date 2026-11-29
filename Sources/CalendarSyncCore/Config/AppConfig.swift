@@ -177,6 +177,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
     /// Show every deletion that waits for a decision as a notification of its own, with the two
     /// answers as its buttons. The questions stay in Settings either way.
     public var notifyDeletions: Bool = true
+    /// Before writing into a calendar of an Exchange account, make sure macOS reaches Exchange; see
+    /// `ExchangeReach`. The check rests on the wording of the system log, so it can be switched off
+    /// should a macOS update change that wording.
+    public var checkExchange: Bool = true
 
     public init() {}
 
@@ -204,6 +208,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         logLevel = try c.decodeIfPresent(LogLevel.self, forKey: .logLevel) ?? logLevel
         setupConfirmed = try c.decodeIfPresent(Bool.self, forKey: .setupConfirmed) ?? setupConfirmed
         notifyDeletions = try c.decodeIfPresent(Bool.self, forKey: .notifyDeletions) ?? notifyDeletions
+        checkExchange = try c.decodeIfPresent(Bool.self, forKey: .checkExchange) ?? checkExchange
     }
 
     public var interval: TimeInterval { TimeInterval(max(1, intervalMinutes) * 60) }

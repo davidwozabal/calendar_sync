@@ -30,12 +30,23 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private var isReady = false
     private var hasAsked = false
     private var reportedPostFailure = false
+    /// Which notice about the Exchange account is showing, if any; see `syncExchangeNotice`.
+    private var exchangeNoticeKind: String?
+    /// Since when the sync has been waiting for Exchange, as far as this object saw it.
+    private var exchangeWaitingSince: Date?
+    /// How many of the coordinator's doubtful writes have their notice.
+    private var doubtfulWritesShown = 0
 
     private nonisolated static let deleteAction = "delete"
     private nonisolated static let keepAction = "keep"
     private nonisolated static let stampKey = "stamp"
     private nonisolated static let failurePrefix = "failed/"
     private nonisolated static let thread = "deletions"
+    private nonisolated static let exchangeNotice = "exchange"
+    /// A sync that waits is only worth a notice once it has waited this long, in seconds. Right
+    /// after the Mac wakes up there is often no network yet, and the next sync goes through.
+    private nonisolated static let exchangePatience: TimeInterval = 300
+    private nonisolated static let doubtfulPrefix = "doubtful/"
     /// How long an answer waits for a running sync, in seconds.
     private nonisolated static let patience = 180
 
@@ -74,6 +85,16 @@ final class DeletionNotifier: NSObject, ObservableObject {
                 }
             }
             .store(in: &subscriptions)
+        coordinator.$exchangeStatus.map { _ in () }
+            .merge(with: coordinator.$doubtfulWrites.map { _ in () })
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.syncExchangeNotice()
+                    self?.showDoubtfulWrites()
+                }
+            }
+            .store(in: &subscriptions)
         Task {
             // An answer that started the app comes first. Its question is then not shown once more.
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -105,6 +126,8 @@ final class DeletionNotifier: NSObject, ObservableObject {
         }
         if now == .notAsked, coordinator.config.notifyDeletions { askOnce() }
         sync()
+        syncExchangeNotice()
+        showDoubtfulWrites()
     }
 
     /// Brings up the system's question whether this app may show notifications. The reply can come
@@ -130,7 +153,9 @@ final class DeletionNotifier: NSObject, ObservableObject {
             center.getDeliveredNotifications { c.resume(returning: $0.map(\.request.identifier)) }
         }
         let open = coordinator.config.notifyDeletions ? Set(coordinator.deletionChecks.map(\.id)) : []
-        let stale = delivered.filter { !open.contains($0) }
+        // A note that a change may not have reached Exchange stays until the user closes it. The
+        // one about waiting for Exchange is shown anew once this run has looked.
+        let stale = delivered.filter { !open.contains($0) && !$0.hasPrefix(Self.doubtfulPrefix) }
         if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
     }
 
@@ -174,6 +199,65 @@ final class DeletionNotifier: NSObject, ObservableObject {
         guard !reportedPostFailure else { return }
         reportedPostFailure = true
         coordinator?.logger.warning("Could not show a notification for a deleted event: \(text). The question is under Settings, Sync.")
+    }
+
+    // MARK: - The Exchange account
+
+    /// One notice while the sync waits because macOS cannot reach Exchange, taken away when it can
+    /// again. It comes with the first look that finds the sync still waiting after a few minutes.
+    /// The menu bar says the same, but its icon is not always in view. It is shown whenever
+    /// macOS allows notifications, also with the notices for deleted events switched off: a sync
+    /// that has stopped is something the user has to learn about.
+    private func syncExchangeNotice() {
+        guard let center, let coordinator, isReady else { return }
+        let kind: String?
+        switch coordinator.exchangeStatus {
+        case .unreachable: kind = "unreachable"
+        case .unknown: kind = "unknown"
+        case .notWatched, .reached: kind = nil
+        }
+        guard let kind else {
+            exchangeWaitingSince = nil
+            if exchangeNoticeKind != nil {
+                exchangeNoticeKind = nil
+                center.removeDeliveredNotifications(withIdentifiers: [Self.exchangeNotice])
+            }
+            return
+        }
+        let since = exchangeWaitingSince ?? Date()
+        exchangeWaitingSince = since
+        // Without the permission nothing is recorded, so the next look tries again.
+        guard kind != exchangeNoticeKind, Date().timeIntervalSince(since) >= Self.exchangePatience, permission == .allowed else { return }
+        exchangeNoticeKind = kind
+        let content = UNMutableNotificationContent()
+        if kind == "unreachable" {
+            content.title = "CalendarSync is waiting for Exchange"
+            content.body = "macOS cannot reach Exchange, so nothing is synced. If the Exchange account asks for its password, sign in under System Settings, Internet Accounts. Syncing goes on by itself after that."
+        } else {
+            content.title = "CalendarSync could not check Exchange"
+            content.body = "It could not tell whether macOS reaches Exchange, so nothing is synced. The reason is under Settings, Sync."
+        }
+        content.threadIdentifier = Self.exchangeNotice
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: Self.exchangeNotice, content: content, trigger: nil), withCompletionHandler: nil)
+    }
+
+    /// A change to one of the user's own events that may not have left this Mac cannot be repeated
+    /// by the app. Each one gets a notice that stays until the user closes it.
+    private func showDoubtfulWrites() {
+        guard let center, let coordinator, isReady, permission == .allowed else { return }
+        let all = coordinator.doubtfulWrites
+        guard all.count > doubtfulWritesShown else { return }
+        for (offset, action) in all[doubtfulWritesShown...].enumerated() {
+            let content = UNMutableNotificationContent()
+            content.title = "A change may not have reached Exchange"
+            content.body = "macOS lost its line to Exchange at that moment: \(action). Compare this event with Outlook."
+            content.threadIdentifier = Self.exchangeNotice
+            if offset == 0 { content.sound = .default }
+            let id = Self.doubtfulPrefix + UUID().uuidString
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
+        }
+        doubtfulWritesShown = all.count
     }
 
     // MARK: - Answers
@@ -269,7 +353,8 @@ extension DeletionNotifier: UNUserNotificationCenterDelegate {
         let stamp = request.content.userInfo[Self.stampKey] as? String
         Task { @MainActor in
             // A click on the note that an answer failed opens the tab; it is not a question itself.
-            if id.hasPrefix(Self.failurePrefix) {
+            // The same goes for the notes about the Exchange account.
+            if id.hasPrefix(Self.failurePrefix) || id == Self.exchangeNotice || id.hasPrefix(Self.doubtfulPrefix) {
                 if action == UNNotificationDefaultActionIdentifier { await self.showSyncTab() }
             } else {
                 await self.received(action: action, id: id, stamp: stamp)

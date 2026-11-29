@@ -109,6 +109,22 @@ public enum DeletionDecision: String, Codable, Sendable {
     case keep
 }
 
+/// A change to one of the user's own events, or a deletion, in a calendar whose account the app
+/// watches; see `ExchangeReach`. Unlike a copy it cannot be made again. If it turns out that it
+/// may not have left this Mac, all the app can do is say so.
+public struct UnconfirmedWrite: Codable, Hashable, Sendable {
+    public var side: Side
+    public var time: Date
+    /// What was done, as the log words it.
+    public var action: String
+
+    public init(side: Side, time: Date, action: String) {
+        self.side = side
+        self.time = time
+        self.action = action
+    }
+}
+
 /// Everything the engine remembers between runs. Persisted as JSON.
 public struct SyncState: Codable, Sendable {
     public var version: Int = 1
@@ -131,6 +147,14 @@ public struct SyncState: Codable, Sendable {
     /// The same copies by the link key of their marker, as "side:key". Apple Calendar can give an
     /// event a new id, and the marker then still says which event was kept.
     public var keptLinks: [String: Date] = [:]
+    /// Copies written into a calendar whose account the app watches, by the key of their original,
+    /// with the time of the write. They are not known to have reached the server yet.
+    public var unconfirmedCopies: [String: Date] = [:]
+    /// Copies to make again, by the key of their original. Their account could not reach its server
+    /// around the time they were written, so they may exist on this Mac only.
+    public var copiesToRemake: Set<String> = []
+    /// Other writes into such a calendar that are not known to have reached the server yet.
+    public var unconfirmedWrites: [UnconfirmedWrite] = []
 
     public init() {}
 
@@ -149,6 +173,9 @@ public struct SyncState: Codable, Sendable {
         pendingDeletions = try c.decodeIfPresent([PendingDeletion].self, forKey: .pendingDeletions) ?? pendingDeletions
         keptCopies = try c.decodeIfPresent([String: Date].self, forKey: .keptCopies) ?? keptCopies
         keptLinks = try c.decodeIfPresent([String: Date].self, forKey: .keptLinks) ?? keptLinks
+        unconfirmedCopies = try c.decodeIfPresent([String: Date].self, forKey: .unconfirmedCopies) ?? unconfirmedCopies
+        copiesToRemake = try c.decodeIfPresent(Set<String>.self, forKey: .copiesToRemake) ?? copiesToRemake
+        unconfirmedWrites = try c.decodeIfPresent([UnconfirmedWrite].self, forKey: .unconfirmedWrites) ?? unconfirmedWrites
     }
 
     /// True while the state describes copies or events to leave alone, so that its calendars matter.
@@ -230,6 +257,68 @@ public struct SyncState: Codable, Sendable {
         mappings.removeAll { $0.originSide == originSide && $0.originId == originId }
     }
 
+    /// An original got a new id: what is recorded about its copy goes with it.
+    public mutating func moveRecords(from oldKey: String, to newKey: String) {
+        guard oldKey != newKey else { return }
+        if let time = unconfirmedCopies.removeValue(forKey: oldKey) { unconfirmedCopies[newKey] = time }
+        if copiesToRemake.remove(oldKey) != nil { copiesToRemake.insert(newKey) }
+    }
+
+    /// Drops what is recorded about copies whose pair no longer exists.
+    public mutating func dropRecordsOfForgottenPairs() {
+        guard !unconfirmedCopies.isEmpty || !copiesToRemake.isEmpty else { return }
+        let keys = Set(mappings.map(\.originKey))
+        unconfirmedCopies = unconfirmedCopies.filter { keys.contains($0.key) }
+        copiesToRemake.formIntersection(keys)
+    }
+
+    /// What settling the unconfirmed writes against the system log came to.
+    public struct Settlement: Equatable, Sendable {
+        /// Writes now known to have been sent, copies and others.
+        public var confirmed = 0
+        /// Copies newly marked to be made again.
+        public var toRemake = 0
+        /// Other writes that may not have left this Mac, as the log worded them.
+        public var doubtfulWrites: [String] = []
+
+        public init() {}
+
+        public var changedSomething: Bool { confirmed > 0 || toRemake > 0 || !doubtfulWrites.isEmpty }
+    }
+
+    /// Goes through the writes that wait for their confirmation. `delivery` says what the system
+    /// log shows for a write at the given time.
+    public mutating func settleUnconfirmed(_ delivery: (Date) -> ExchangeDelivery) -> Settlement {
+        var result = Settlement()
+        for (key, time) in unconfirmedCopies.sorted(by: { $0.key < $1.key }) {
+            switch delivery(time) {
+            case .sent:
+                unconfirmedCopies.removeValue(forKey: key)
+                result.confirmed += 1
+            case .doubtful:
+                unconfirmedCopies.removeValue(forKey: key)
+                if copiesToRemake.insert(key).inserted { result.toRemake += 1 }
+            case .open:
+                break
+            }
+        }
+        var open: [UnconfirmedWrite] = []
+        for write in unconfirmedWrites {
+            switch delivery(write.time) {
+            case .sent: result.confirmed += 1
+            case .doubtful: result.doubtfulWrites.append(write.action)
+            case .open: open.append(write)
+            }
+        }
+        unconfirmedWrites = open
+        return result
+    }
+
+    /// The earliest write that still waits for its confirmation.
+    public var earliestUnconfirmedWrite: Date? {
+        (Array(unconfirmedCopies.values) + unconfirmedWrites.map(\.time)).min()
+    }
+
     /// Drops mappings whose origin start lies further in the past than `before`, and with them
     /// what else is recorded about events that old.
     public mutating func prune(before: Date) {
@@ -237,6 +326,7 @@ public struct SyncState: Codable, Sendable {
         pendingDeletions.removeAll { $0.time.startInstant < before }
         keptCopies = keptCopies.filter { $0.value >= before }
         keptLinks = keptLinks.filter { $0.value >= before }
+        dropRecordsOfForgottenPairs()
     }
 }
 

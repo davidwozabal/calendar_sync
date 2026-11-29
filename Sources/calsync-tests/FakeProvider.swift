@@ -14,6 +14,8 @@ class FakeProvider: CalendarProvider, @unchecked Sendable {
     var failNextCall: Error?
     /// Armed after the next list call, so that the failure hits a write.
     var failAfterListing: Error?
+    /// Hits the next create only.
+    var failNextCreate: Error?
     var clock: Date = Date(timeIntervalSince1970: 1_800_000_000)
 
     init(side: Side, name: String) {
@@ -111,6 +113,7 @@ class FakeProvider: CalendarProvider, @unchecked Sendable {
         try sync {
             calls.append("create:\(event.title)")
             try checkFailure()
+            if let f = failNextCreate { failNextCreate = nil; throw f }
             var e = mutateOnStore?(event) ?? event
             counter += 1
             e.id = "\(side.rawValue)-\(counter)"
@@ -193,6 +196,8 @@ final class Harness {
     }()
     /// Copies the main pair's last dry run would have put into `a`; see `SyncEngine.plannedCopies`.
     var planned: [SyncEvent] = []
+    /// Sides whose calendar belongs to an account the app watches; see `ExchangeReach`.
+    var watched: Set<Side> = []
     var options = SyncOptions()
     let logger = NullLogger()
     var now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00Z
@@ -215,7 +220,7 @@ final class Harness {
         SyncEngine(providerA: a, providerB: b, options: options, state: state,
                    persist: { [unowned self] s in self.persistCount += 1; self.state = s },
                    logger: logger, now: now, timeZone: tz,
-                   foreignIds: [.a: workCopies(familyState)])
+                   foreignIds: [.a: workCopies(familyState)], watchedSides: watched)
     }
 
     private func familyEngine() -> SyncEngine {
@@ -223,7 +228,7 @@ final class Harness {
                    options: options.forLinkedCalendar(toWork: familyToWork, fromWork: familyFromWork), state: familyState,
                    persist: { [unowned self] s in self.familyState = s },
                    logger: logger, now: now, timeZone: tz, namespace: Harness.familyNamespace,
-                   foreignIds: [.a: workCopies(state)], extraForeign: [.a: planned])
+                   foreignIds: [.a: workCopies(state)], extraForeign: [.a: planned], watchedSides: watched)
     }
 
     /// Carries out the user's decisions on waiting deletions of the main pair.

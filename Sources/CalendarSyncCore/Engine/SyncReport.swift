@@ -31,6 +31,11 @@ public struct SyncReport: Sendable, Codable {
     public var unchanged: Int = 0
     public var orphansAdopted: Int = 0
     public var orphansDeleted: Int = 0
+    /// Copies made again because their account could not reach its server when they were written.
+    public var remade: Int = 0
+    /// True if the sync was not started at all, for the reason in `fatalError`. Nothing was read
+    /// or written, and nothing failed.
+    public var held: Bool = false
     /// Deletions that wait for the user's decision after this run, and how many of them are new.
     public var awaitingCheck: Int = 0
     public var checksAdded: Int = 0
@@ -61,6 +66,7 @@ public struct SyncReport: Sendable, Codable {
         unchanged += other.unchanged
         orphansAdopted += other.orphansAdopted
         orphansDeleted += other.orphansDeleted
+        remade += other.remade
         awaitingCheck += other.awaitingCheck
         checksAdded += other.checksAdded
         issues += other.issues
@@ -70,12 +76,13 @@ public struct SyncReport: Sendable, Codable {
     }
 
     public var succeeded: Bool { fatalError == nil && issues.isEmpty }
-    public var changes: Int { created + updated + deleted + backPropagated + orphansDeleted }
+    public var changes: Int { created + updated + deleted + backPropagated + orphansDeleted + remade }
 
     /// What happened, without the totals: "3 created, 1 updated", or "no changes".
     public var changeSummary: String {
         var items: [String] = []
         if created > 0 { items.append("\(created) created") }
+        if remade > 0 { items.append("\(remade) made again") }
         if updated > 0 { items.append("\(updated) updated") }
         if backPropagated > 0 { items.append("\(backPropagated) edits written back") }
         if deleted > 0 { items.append("\(deleted) deleted") }
@@ -90,7 +97,7 @@ public struct SyncReport: Sendable, Codable {
     }
 
     public var summaryLine: String {
-        if let f = fatalError { return "Failed: \(f)" }
+        if let f = fatalError { return held ? f : "Failed: \(f)" }
         return (dryRun ? "Dry run: " : "") + changeSummary + " (\(listedA) + \(listedB) events scanned)"
     }
 

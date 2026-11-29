@@ -54,6 +54,19 @@ public final class EventKitStore: @unchecked Sendable {
         }
     }
 
+    /// Asks macOS to bring its accounts up to date with their servers. It returns at once; what
+    /// came of it shows in the system log a moment later, see `ExchangeReach`.
+    public func refreshSources() async {
+        _ = try? await perform { $0.refreshSourcesIfNecessary() }
+    }
+
+    /// The ids of the calendars that belong to an Exchange account.
+    public func exchangeCalendarIds() async throws -> Set<String> {
+        try await perform { store in
+            Set(store.calendars(for: .event).filter { $0.source?.sourceType == .exchange }.map(\.calendarIdentifier))
+        }
+    }
+
     /// Every event calendar that Apple Calendar shows, default calendar first within its account.
     public func calendars() async throws -> [CalendarInfo] {
         try await perform { store in

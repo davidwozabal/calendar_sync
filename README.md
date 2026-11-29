@@ -30,6 +30,9 @@ Exchange  ⇄  Apple Calendar's accounts  ⇄  CalendarSync.app  ⇄  Apple Cale
   counts as two events. **A copy is never copied back.** The preview lists what is left alone.
 - Safe by design: nothing is written before your first manual sync, deletions are double-checked, mass
   deletions and unusual waves of new or edited copies stop the sync, and one button removes every copy again.
+- **It waits while the work account is signed out.** macOS does not send what was written into an
+  Exchange calendar during that time, not even later. So the app looks first whether macOS reaches
+  Exchange, syncs only then, and makes a copy again if the account dropped out while it was written.
 - Menu bar app with a Settings window, "Sync now", pause, launch at login.
 - No Xcode needed: builds with the Command Line Tools (`make install`).
 
@@ -173,6 +176,28 @@ copy returns when its date comes into range. Under **Settings, Sync, Conflicts a
 have copies of deleted originals removed without asking, and choose what happens to the original of a
 deleted copy: ask, re-create the copy, delete the original, or stop syncing that event.
 
+Exchange sign-in: the app writes its copies into Apple Calendar, and macOS sends them on. While macOS
+has lost the sign-in of an Exchange account, which happens when the organisation asks for the password
+again, a copy written into that account's calendar stays on the Mac and is not sent after the sign-in
+is back. Apple Calendar gives an app no sign of that. The Exchange service of macOS does note every
+attempt to reach the server in the system log, so that is what the app reads:
+
+- Before a sync it asks macOS to refresh its accounts and reads what came of it. If the last attempt
+  failed, or if the log shows nothing to go by, the sync does not start. The menu and the Sync tab
+  say so, a notification follows if it still waits after a few minutes, and the next sync looks again. Answers about deleted events and
+  **Remove All Copies** wait the same way. A preview goes ahead and says that a sync would wait.
+- After a sync that wrote into an Exchange calendar it looks once more. If the account answered
+  shortly before the writes and again after them, with no failure in between, they count as sent.
+- If the account failed around the writes, the copies written then are marked, and the next sync that
+  reaches Exchange deletes each of them and writes it again. That gives one event whether or not the
+  first one had been sent. A change to one of your own events, or a deletion, cannot be repeated that
+  way, so the app names each one and asks you to compare it with Outlook.
+
+The check applies to calendars of an Exchange account that are reached through Apple Calendar. Reading
+the system log needs an administrator's account on the Mac. The wording of the log is Apple's and may
+change with a macOS update; it was read on macOS 26.7 and 27.0. If the app cannot tell, it waits and
+says why, and the check can be switched off under **Settings, Advanced**.
+
 Files: `~/Library/Application Support/CalendarSync/` holds `config.json`, `state.json` (the pair
 table) and `calendarsync.log`. OAuth tokens for direct connections are stored in the login keychain.
 To try a new build on a copy of these files, start it with `CALENDARSYNC_HOME` set to the copy's folder.
@@ -193,12 +218,22 @@ calsync use google <calendar-id>
 calsync sync --dry-run
 calsync sync
 calsync run                      # foreground scheduler, Ctrl-C to stop
+calsync exchange                 # does macOS reach Exchange? read from the system log
+```
+
+`calsync exchange` only reads, and needs no calendar access. The app answers the same question the way
+it does before a sync, after asking macOS to refresh, and writes the answer to a file without any
+event titles:
+
+```bash
+open -W -n /Applications/CalendarSync.app --args --exchange-check ~/Desktop/calendarsync-exchange.txt
 ```
 
 ## Limitations and known issues
 
-- **The Apple Calendar connection depends on EWS** until Apple ships Microsoft Graph support, and
-  CalendarSync cannot detect when Apple Calendar has stopped updating. See the setup guide.
+- **The Apple Calendar connection depends on EWS** until Apple ships Microsoft Graph support. See the
+  setup guide. CalendarSync notices when macOS cannot reach Exchange and waits, as described under
+  How it works. It does not look at the sign-in of a Google account in the same way.
 - **Private events** cannot be detected or created through Apple Calendar. Use a fixed title for
   copies, or a title filter, where that matters.
 - **Direct connection to Microsoft.** Many organisations do not let users consent to calendar

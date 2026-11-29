@@ -17,6 +17,9 @@ struct MenuContent: View {
                 Text("Syncing…")
             } else if !coordinator.isReadyToSync {
                 Text("Setup required")
+            } else if let r = coordinator.lastReport, r.held {
+                // Not started. The reason follows in the line with the warning sign.
+                Text("Waiting for Exchange since \(Self.relative.localizedString(for: r.started, relativeTo: Date()))")
             } else if let r = coordinator.lastReport {
                 Text("Last sync \(Self.relative.localizedString(for: r.started, relativeTo: Date()))")
                 Text(r.summaryLine).font(.caption)
@@ -31,6 +34,10 @@ struct MenuContent: View {
             if !coordinator.deletionChecks.isEmpty {
                 let count = coordinator.deletionChecks.count
                 Text(count == 1 ? "1 deleted event waits for your check" : "\(count) deleted events wait for your check")
+            }
+            if coordinator.copiesToRemake > 0 {
+                let count = coordinator.copiesToRemake
+                Text(count == 1 ? "1 copy will be made again" : "\(count) copies will be made again").font(.caption)
             }
             if coordinator.isReadyToSync, !coordinator.config.setupConfirmed, !coordinator.isSyncing {
                 // After setup, after removing all copies, and after a change of direction.

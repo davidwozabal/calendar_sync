@@ -223,7 +223,8 @@ have closed a circle.
 - Series-level recurrence (RRULE mapping, exceptions as exceptions) – would allow editing
   a whole series on the copy side.
 - Exchange on-premises through a direct EWS connection (Apple Calendar already reaches it).
-- Detecting that Apple Calendar has stopped updating an account.
+- Detecting that Apple Calendar has stopped updating a Google account. For Exchange accounts the
+  app reads the system log before every sync; see "Exchange sign-in" in the README.
 - Fuzzy initial matching (title + start + end) to adopt copies made by another tool.
 - Notifications (user notification on sync errors), per-calendar colour mapping,
   multiple calendar pairs.

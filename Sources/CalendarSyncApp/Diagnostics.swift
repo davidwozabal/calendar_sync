@@ -10,22 +10,69 @@ import CalendarSyncCore
 ///     open -n CalendarSync.app --args --live-test <calendarId> <report>
 ///     open -n CalendarSync.app --args --mirror-test <calendarId> <minutes> <report>
 ///     open -n CalendarSync.app --args --dry-run <report>
+///     open -n CalendarSync.app --args --exchange-check <report>
 ///     open -n CalendarSync.app --args --snapshot <tab> <png> <report>
 ///     open -n CalendarSync.app --args --snapshot-demo <tab> <png> <report>
 ///
 /// The report ends with the line "DONE". It holds no event titles or notes. `--dry-run` previews the
-/// saved setup like the Preview button does. `--snapshot` draws one Settings tab (calendars, privacy,
+/// saved setup like the Preview button does. `--exchange-check` says whether macOS reaches Exchange,
+/// the way the app looks before a sync; it changes nothing and never asks for calendar access. `--snapshot` draws one Settings tab (calendars, privacy,
 /// privacy-linked, sync or advanced) or the menu into a picture, which checks the layout on a Mac
 /// where the screen cannot be captured. `--snapshot-demo` does so with made-up calendars and settings
 /// in a temporary folder, and needs no access to the real ones; add `--no-checks` before the tab to
-/// leave out the made-up deletions that wait for a decision.
+/// leave out the made-up deletions that wait for a decision, and `--waiting` to show a sync that
+/// waits because macOS cannot reach Exchange.
 @MainActor
 enum Diagnostics {
     private final class QuietLogger: SyncLogger, @unchecked Sendable {
         func log(_ level: LogLevel, _ message: String) {}
     }
 
-    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--snapshot", "--snapshot-demo"]
+    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--snapshot", "--snapshot-demo"]
+
+    /// What the Exchange service of macOS noted lately and what the app makes of it; see
+    /// `ExchangeReach`. With calendar access, macOS is first asked to contact its servers, as before
+    /// a sync. Without it the notes of the last minutes are read as they are.
+    private static func exchangeCheck(coordinator: SyncCoordinator, write: (String) -> Void) async {
+        write("check switched on: \(coordinator.config.checkExchange)")
+        var entries: [ExchangeLogEntry] = []
+        let reach: ExchangeReach
+        if EventKitStore.access == .granted {
+            let all = (try? await coordinator.eventStore.exchangeCalendarIds()) ?? []
+            write("calendars in an Exchange account: \(all.count), of them in the sync: \(await coordinator.watchedCalendarIds().count)")
+            let look = await coordinator.exchangeCheck.look()
+            write("asked macOS to refresh: yes")
+            entries = look.entries
+            reach = look.reach
+        } else {
+            write("asked macOS to refresh: no (that needs calendar access, which this check does not ask for)")
+            do {
+                entries = try await ExchangeLogReader.entries(since: Date().addingTimeInterval(-900))
+                reach = ExchangeLog.reach(from: entries, since: Date().addingTimeInterval(-600))
+            } catch {
+                reach = .unknown((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            }
+        }
+        for line in exchangeLines(reach: reach, entries: entries) { write(line) }
+    }
+
+    /// The verdict and the last notes behind it. An account goes by a number, not by its id.
+    static func exchangeLines(reach: ExchangeReach, entries: [ExchangeLogEntry]) -> [String] {
+        var lines: [String] = []
+        switch reach {
+        case .reached(let at): lines.append("verdict: macOS reached Exchange, last at \(ISO8601.string(at))")
+        case .failed(let at): lines.append("verdict: macOS could not reach Exchange, last failure at \(ISO8601.string(at))")
+        case .unknown(let why): lines.append("verdict: could not tell, \(why)")
+        }
+        lines.append("a sync would \(reach.isReached ? "go ahead" : "wait")")
+        var numbers: [String: Int] = [:]
+        for account in entries.compactMap(\.account) where numbers[account] == nil { numbers[account] = numbers.count + 1 }
+        lines.append("notes read: \(entries.count), accounts named: \(numbers.count)")
+        for entry in entries.suffix(12) {
+            lines.append("  \(ISO8601.string(entry.time)) \(entry.outcome.rawValue)\(entry.account.flatMap { numbers[$0] }.map { " account \($0)" } ?? "")")
+        }
+        return lines
+    }
 
     /// A coordinator over made-up calendars, with settings and state in a temporary folder.
     private static func demoCoordinator() -> SyncCoordinator {
@@ -92,9 +139,18 @@ enum Diagnostics {
             report.awaitingCheck = 4
             report.parts = ["Google (name@example.org): 5 created, 28 already on both calendars, 3 skipped, 1 waiting for your check", "Family: 7 created, 3 waiting for your check"]
         }
+        var exchange = ExchangeStatus.reached(checkedAt: Date())
+        if CommandLine.arguments.contains("--waiting") {
+            // A sync that did not start, and two copies written just before the account dropped out.
+            exchange = .unreachable(since: Date().addingTimeInterval(-700), checkedAt: Date().addingTimeInterval(-60))
+            family.copiesToRemake = Set(family.mappings.prefix(2).map(\.originKey))
+            report = SyncReport(started: Date().addingTimeInterval(-60))
+            report.held = true
+            report.fatalError = ExchangeGate.holdMessage(for: .failed(Date().addingTimeInterval(-700)))
+        }
         try? demo.stateStore.save(main)
         try? demo.stateStore(forLinked: demo.config.linked[0].id).save(family)
-        demo.enterDemoMode(calendars: calendars, counts: ["work": 93, "base": 42, "family": 45, "holidays": 8, "club": 1], report: report)
+        demo.enterDemoMode(calendars: calendars, counts: ["work": 93, "base": 42, "family": 45, "holidays": 8, "club": 1], report: report, exchange: exchange)
         demo.refreshStateSummary()
         return demo
     }
@@ -143,7 +199,7 @@ enum Diagnostics {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(where: { modes.contains($0) }) else { return false }
         let mode = args[i]
-        let rest = Array(args[(i + 1)...]).filter { $0 != "--no-checks" }
+        let rest = Array(args[(i + 1)...]).filter { $0 != "--no-checks" && $0 != "--waiting" }
         guard let path = rest.last else { NSApp.terminate(nil); return true }
         let url = URL(fileURLWithPath: path)
         var lines: [String] = []
@@ -159,6 +215,11 @@ enum Diagnostics {
             if mode == "--snapshot" || mode == "--snapshot-demo" {
                 guard rest.count >= 3 else { write("usage: \(mode) <calendars|privacy|privacy-linked|sync|advanced> <png> <report>"); return }
                 await snapshot(tab: rest[0], coordinator: mode == "--snapshot" ? coordinator : demoCoordinator(), to: rest[1], write: write)
+                return
+            }
+            // Reads the system log, and must not bring up the access prompt either.
+            if mode == "--exchange-check" {
+                await exchangeCheck(coordinator: coordinator, write: write)
                 return
             }
             let granted = EventKitStore.access == .granted ? true : await coordinator.requestAppleCalendarAccess()
@@ -216,8 +277,15 @@ enum Diagnostics {
                     write("could not run: \(coordinator.lastError ?? "unknown")")
                     return
                 }
+                switch coordinator.exchangeStatus {
+                case .notWatched: write("exchange: not watched (no calendar of the sync is in an Exchange account, or the check is switched off)")
+                case .reached: write("exchange: reached, a sync would go ahead")
+                case .unreachable(let since, _): write("exchange: not reached, last failure at \(ISO8601.string(since)), a sync would wait")
+                case .unknown(let reason, _): write("exchange: could not tell, \(reason), a sync would wait")
+                }
+                write("exchange: copies not confirmed as sent=\(coordinator.unconfirmedCopies) copies to make again=\(coordinator.copiesToRemake)")
                 write("listed: work=\(r.listedA) others=\(r.listedB)")
-                write("would create=\(r.created) update=\(r.updated) writeBack=\(r.backPropagated) delete=\(r.deleted) relink=\(r.orphansAdopted) removeOrphans=\(r.orphansDeleted) conflicts=\(r.conflicts) alreadyOnBoth=\(r.alreadyOnBoth) skipped=\(r.skipped) unchanged=\(r.unchanged) waitingForCheck=\(r.awaitingCheck) newlyAsked=\(r.checksAdded)")
+                write("would create=\(r.created) makeAgain=\(r.remade) update=\(r.updated) writeBack=\(r.backPropagated) delete=\(r.deleted) relink=\(r.orphansAdopted) removeOrphans=\(r.orphansDeleted) conflicts=\(r.conflicts) alreadyOnBoth=\(r.alreadyOnBoth) skipped=\(r.skipped) unchanged=\(r.unchanged) waitingForCheck=\(r.awaitingCheck) newlyAsked=\(r.checksAdded)")
                 write("deletions: original deleted=\(config.sync.originDeletionPolicy.rawValue) copy deleted=\(config.sync.copyDeletionPolicy.rawValue)")
                 for part in r.parts { write("  part: \(clean(part))") }
                 // Where each copy would go and where it comes from, read off the end of the action lines.
@@ -229,7 +297,7 @@ enum Diagnostics {
                 write("already there: \(r.alreadyThereReasons.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))")
                 write("actions by kind: \(Dictionary(grouping: r.actions) { $0.split(separator: " ").prefix(2).joined(separator: " ") }.mapValues(\.count).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; "))")
                 write("fatal: \(r.fatalError ?? "none")")
-                for issue in r.issues { write("issue: \(clean(issue.message))") }
+                for issue in r.issues { write("issue: \(clean(SyncReport.withoutTitle(issue.message)))") }
                 // Each change with a code in place of its title.
                 let changes = r.actions.filter { !$0.hasPrefix("Leave alone") }
                 for action in changes.prefix(400) { write("  change: \(clean(SyncReport.withoutTitle(action)))") }

@@ -21,6 +21,8 @@ struct CalSyncCLI {
       calsync sync [--dry-run]               Run one sync
       calsync run                            Keep syncing on the configured interval
       calsync log [lines]                    Show the end of the log file
+      calsync exchange                       Say whether macOS reaches Exchange, from the system log
+      calsync exchange --write <time>        Say whether something written at that time (ISO 8601) was sent
       calsync reset-state                    Forget event pairings (copies are re-linked next sync)
       calsync config-path                    Print where files live
     """
@@ -74,6 +76,31 @@ struct CalSyncCLI {
                 if let text = try? String(contentsOf: url, encoding: .utf8) {
                     print(text.split(separator: "\n").suffix(n).joined(separator: "\n"))
                 } else { print("No log yet.") }
+            case "exchange":
+                func words(_ reach: ExchangeReach) -> String {
+                    switch reach {
+                    case .reached(let at): return "macOS reached Exchange, last at \(ISO8601.string(at)). A sync would go ahead."
+                    case .failed(let at): return "macOS could not reach Exchange, last failure at \(ISO8601.string(at)). A sync would wait."
+                    case .unknown(let why): return "Could not tell: \(why) in the 10 minutes before. A sync would wait."
+                    }
+                }
+                if let i = args.firstIndex(of: "--write") {
+                    // What the log of the last day says about a moment in the past.
+                    guard args.count > i + 1, let time = ISO8601.parse(args[i + 1]) else { throw CLIError.usage }
+                    let entries = try await ExchangeLogReader.entries(since: time.addingTimeInterval(-600 - ExchangeLog.spanBeforeWrite))
+                    print("A look at \(ISO8601.string(time)): " + words(ExchangeLog.reach(from: entries.filter { $0.time <= time }, since: time.addingTimeInterval(-600))))
+                    switch ExchangeLog.delivery(ofWriteAt: time, entries: entries) {
+                    case .sent: print("Written then: sent. The account answered shortly before and again after, with no failure in between.")
+                    case .doubtful: print("Written then: doubtful. The account failed around that time, so it may exist on this Mac only.")
+                    case .open: print("Written then: open. The log does not show an answer of the account after it.")
+                    }
+                    break
+                }
+                // Reads only. The app looks the same way before a sync, after asking macOS to refresh.
+                let entries = try await ExchangeLogReader.entries(since: Date().addingTimeInterval(-900))
+                print(words(ExchangeLog.reach(from: entries, since: Date().addingTimeInterval(-600))))
+                print("Notes of the Exchange service in the last 15 minutes: \(entries.count)")
+                for entry in entries.suffix(12) { print("  \(ISO8601.string(entry.time)) \(entry.outcome.rawValue)") }
             case "reset-state":
                 try await MainActor.run { try coordinator.resetState() }
                 print("State reset.")

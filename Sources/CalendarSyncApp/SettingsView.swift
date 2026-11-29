@@ -560,6 +560,7 @@ struct SyncTab: View {
                     if coordinator.isSyncing || previewing { ProgressView().controlSize(.small) }
                     Spacer()
                 }
+                exchangeLines
                 if !coordinator.isReadyToSync {
                     ForEach(coordinator.setupProblems, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
                 } else if !coordinator.config.setupConfirmed {
@@ -570,9 +571,12 @@ struct SyncTab: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if let r = shownReport {
-                    Text(r.dryRun ? "Preview from \(Self.time(r.started)). Nothing was changed." : "Synced at \(Self.time(r.started)).")
+                    Text(r.dryRun ? "Preview from \(Self.time(r.started)). Nothing was changed."
+                         : r.held ? "Waited at \(Self.time(r.started)). Nothing was read or changed."
+                         : "Synced at \(Self.time(r.started)).")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(r.summaryLine).font(.callout)
+                    // Why a sync waited stands above already.
+                    if !r.held || !coordinator.exchangeStatus.holdsWrites { Text(r.summaryLine).font(.callout) }
                     if r.parts.count > 1 {
                         ForEach(r.parts, id: \.self) { Text($0).font(.caption) }
                     }
@@ -598,6 +602,41 @@ struct SyncTab: View {
         .formStyle(.grouped)
         // The permission may have been changed in System Settings since the tab was last shown.
         .task { await notifier.refreshPermission() }
+    }
+
+    /// What the app knows about reaching Exchange, and what waits because of it. Nothing is shown
+    /// when no calendar of the sync belongs to an Exchange account.
+    @ViewBuilder
+    private var exchangeLines: some View {
+        switch coordinator.exchangeStatus {
+        case .notWatched:
+            EmptyView()
+        case .reached(let checkedAt):
+            Text("macOS reached Exchange at \(Self.time(checkedAt)). The app looks before every sync and writes only then.")
+                .font(.caption).foregroundStyle(.secondary)
+        case .unreachable(_, let checkedAt):
+            Label("macOS could not reach Exchange at \(Self.time(checkedAt)), so nothing is synced. If the Exchange account asks for its password, sign in under System Settings, Internet Accounts. The next sync looks again.",
+                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+        case .unknown(let reason, let checkedAt):
+            Label("At \(Self.time(checkedAt)) the app could not tell whether macOS reaches Exchange, so nothing is synced: \(reason). The check can be switched off under Advanced.",
+                  systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
+        }
+        if coordinator.copiesToRemake > 0 {
+            let count = coordinator.copiesToRemake
+            Text(count == 1 ? "1 copy was written while macOS could not reach Exchange and may exist on this Mac only. The next sync that reaches Exchange makes it again."
+                 : "\(count) copies were written while macOS could not reach Exchange and may exist on this Mac only. The next sync that reaches Exchange makes them again.")
+                .font(.caption).foregroundStyle(.orange)
+        }
+        if coordinator.unconfirmedCopies > 0 {
+            let count = coordinator.unconfirmedCopies
+            Text(count == 1 ? "1 copy is not confirmed as sent to Exchange yet. The next sync looks again."
+                 : "\(count) copies are not confirmed as sent to Exchange yet. The next sync looks again.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        ForEach(Array(coordinator.doubtfulWrites.suffix(5).enumerated()), id: \.offset) { _, action in
+            Text("May not have reached Exchange: \(action). Compare this event with Outlook.")
+                .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+        }
     }
 }
 
@@ -825,6 +864,13 @@ struct AdvancedTab: View {
                     Text(launchError).font(.caption).foregroundStyle(.red)
                     Text("Login items only work when the app runs from a stable location such as /Applications.").font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            Section {
+                Toggle("Look whether macOS reaches Exchange before every sync (recommended)", isOn: coordinator.binding(\.checkExchange))
+            } header: {
+                Text("Exchange account")
+            } footer: {
+                Text("A copy written while macOS has lost the sign-in of an Exchange account stays on this Mac and is not sent later. So the app syncs only after macOS has reached Exchange, which it reads from the system log, and makes a copy again if the account dropped out while it was written. The log's wording is Apple's. Switch this off only if the check itself stops working, for example after a macOS update.")
             }
             Section("Diagnostics") {
                 Picker("Log level", selection: coordinator.binding(\.logLevel)) {
