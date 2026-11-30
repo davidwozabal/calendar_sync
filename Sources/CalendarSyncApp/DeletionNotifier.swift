@@ -251,7 +251,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
         for (offset, action) in all[doubtfulWritesShown...].enumerated() {
             let content = UNMutableNotificationContent()
             content.title = "A change may not have reached Exchange"
-            content.body = "macOS lost its line to Exchange at that moment: \(action). Compare this event with Outlook."
+            content.body = "macOS lost its line to Exchange right after: \(action). Compare this event with Outlook."
             content.threadIdentifier = Self.exchangeNotice
             if offset == 0 { content.sound = .default }
             let id = Self.doubtfulPrefix + UUID().uuidString

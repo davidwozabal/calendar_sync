@@ -31,8 +31,10 @@ public struct SyncReport: Sendable, Codable {
     public var unchanged: Int = 0
     public var orphansAdopted: Int = 0
     public var orphansDeleted: Int = 0
-    /// Copies made again because their account could not reach its server when they were written.
+    /// Copies made again because the earlier ones did not reach their server.
     public var remade: Int = 0
+    /// New copies not made yet, because the first ones of this sync have not reached their server.
+    public var deferred: Int = 0
     /// True if the sync was not started at all, for the reason in `fatalError`. Nothing was read
     /// or written, and nothing failed.
     public var held: Bool = false
@@ -67,6 +69,7 @@ public struct SyncReport: Sendable, Codable {
         orphansAdopted += other.orphansAdopted
         orphansDeleted += other.orphansDeleted
         remade += other.remade
+        deferred += other.deferred
         awaitingCheck += other.awaitingCheck
         checksAdded += other.checksAdded
         issues += other.issues
@@ -91,6 +94,7 @@ public struct SyncReport: Sendable, Codable {
         if conflicts > 0 { items.append("\(conflicts) conflicts") }
         if alreadyOnBoth > 0 { items.append("\(alreadyOnBoth) already on both calendars") }
         if skipped > 0 { items.append("\(skipped) skipped") }
+        if deferred > 0 { items.append("\(deferred) waiting for Exchange") }
         if awaitingCheck > 0 { items.append("\(awaitingCheck) waiting for your check") }
         if !issues.isEmpty { items.append("\(issues.count) errors") }
         return items.isEmpty ? "no changes" : items.joined(separator: ", ")

@@ -32,7 +32,8 @@ Exchange  ⇄  Apple Calendar's accounts  ⇄  CalendarSync.app  ⇄  Apple Cale
   deletions and unusual waves of new or edited copies stop the sync, and one button removes every copy again.
 - **It waits while the work account is signed out.** macOS does not send what was written into an
   Exchange calendar during that time, not even later. So the app looks first whether macOS reaches
-  Exchange, syncs only then, and makes a copy again if the account dropped out while it was written.
+  Exchange, lets new copies in a few at a time until one is seen on the server, and makes a copy
+  again that did not arrive.
 - Menu bar app with a Settings window, "Sync now", pause, launch at login.
 - No Xcode needed: builds with the Command Line Tools (`make install`).
 
@@ -179,24 +180,34 @@ deleted copy: ask, re-create the copy, delete the original, or stop syncing that
 Exchange sign-in: the app writes its copies into Apple Calendar, and macOS sends them on. While macOS
 has lost the sign-in of an Exchange account, which happens when the organisation asks for the password
 again, a copy written into that account's calendar stays on the Mac and is not sent after the sign-in
-is back. Apple Calendar gives an app no sign of that. The Exchange service of macOS does note every
-attempt to reach the server in the system log, so that is what the app reads:
+is back. The public interface of Apple Calendar gives an app no sign of that. Apple Calendar's own
+notes do: an account records when it last came back from its server and with what error, and an event
+carries the server's id once the server has taken it. The app reads those:
 
-- Before a sync it asks macOS to refresh its accounts and reads what came of it. If the last attempt
-  failed, or if the log shows nothing to go by, the sync does not start. The menu and the Sync tab
-  say so, a notification follows if it still waits after a few minutes, and the next sync looks again. Answers about deleted events and
-  **Remove All Copies** wait the same way. A preview goes ahead and says that a sync would wait.
-- After a sync that wrote into an Exchange calendar it looks once more. If the account answered
-  shortly before the writes and again after them, with no failure in between, they count as sent.
-- If the account failed around the writes, the copies written then are marked, and the next sync that
-  reaches Exchange deletes each of them and writes it again. That gives one event whether or not the
-  first one had been sent. A change to one of your own events, or a deletion, cannot be repeated that
-  way, so the app names each one and asks you to compare it with Outlook.
+- Before a sync it asks macOS to refresh its accounts and waits for the Exchange account to come back
+  from its server. If that round ends in an error, or does not come back, the sync does not start.
+  The menu and the Sync tab say so, a notification follows if it still waits after a few minutes, and
+  the next sync looks again. Answers about deleted events and **Remove All Copies** wait the same
+  way. A preview goes ahead and says that a sync would wait.
+- The first new copy of a sync is written, and the next one waits until that first one carries the
+  server's id. Only then do the others follow. If it does not arrive within 45 seconds, one more copy
+  is written, and after that none: whatever goes wrong with the account, at most two copies are left
+  on the Mac only. The others are made by a later sync, once one has arrived.
+- After a sync that wrote into an Exchange calendar the app looks again, a few seconds later and a
+  few more times over the next minutes. A new copy counts as arrived when it carries the server's id.
+  Each look also asks macOS to go to the server, which is what gets a waiting copy sent.
+- A copy that still has no id ten minutes after the account was seen at work is deleted and written
+  again by the next sync. That gives one event whether or not the first one had been sent. A copy
+  that is gone from the calendar is never made again this way: the app asks, as for any deleted copy. A change
+  to one of your own events, or a deletion, carries no such sign. It counts as sent when the account
+  has made a round after it. If the account fails before that, the app names the change and asks you
+  to compare it with Outlook.
 
-The check applies to calendars of an Exchange account that are reached through Apple Calendar. Reading
-the system log needs an administrator's account on the Mac. The wording of the log is Apple's and may
-change with a macOS update; it was read on macOS 26.7 and 27.0. If the app cannot tell, it waits and
-says why, and the check can be switched off under **Settings, Advanced**.
+The check applies to calendars of an Exchange account that are reached through Apple Calendar. It needs
+no administrator. The names of the notes are Apple's and are not part of what Apple documents, so they
+may change with a macOS update; they were read on macOS 26.7 and 27.0. The app reads a note only where
+macOS offers it as a plain value. If it cannot tell, it waits and says why, and the check can be
+switched off under **Settings, Advanced**.
 
 Files: `~/Library/Application Support/CalendarSync/` holds `config.json`, `state.json` (the pair
 table) and `calendarsync.log`. OAuth tokens for direct connections are stored in the login keychain.
@@ -218,20 +229,21 @@ calsync use google <calendar-id>
 calsync sync --dry-run
 calsync sync
 calsync run                      # foreground scheduler, Ctrl-C to stop
-calsync exchange                 # does macOS reach Exchange? read from the system log
+calsync exchange                 # what the system log says about reaching Exchange
 ```
 
-`calsync exchange` only reads, and needs no calendar access. The app answers the same question the way
-it does before a sync, after asking macOS to refresh, and writes the answer to a file without any
-event titles:
+`calsync exchange` reads what the Exchange service of macOS notes in the system log. It needs no
+calendar access, but an administrator's account, and the app does not go by it. The app answers the
+question the way it does before a sync, after asking macOS to refresh, and writes the answer to a file
+without any event titles:
 
 ```bash
 open -W -n /Applications/CalendarSync.app --args --exchange-check ~/Desktop/calendarsync-exchange.txt
 ```
 
 With `--marks` in place of `--exchange-check` the file lists what Apple Calendar itself notes about the
-standing of the synced calendars and their events with their servers, and what the app logged about
-the copies it wrote into an Exchange calendar. That only reads as well, and needs no administrator.
+standing of the synced calendars and their events with their servers. Both only read, and neither
+needs an administrator.
 
 ## Limitations and known issues
 

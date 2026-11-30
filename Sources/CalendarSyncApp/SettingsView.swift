@@ -623,15 +623,21 @@ struct SyncTab: View {
         }
         if coordinator.copiesToRemake > 0 {
             let count = coordinator.copiesToRemake
-            Text(count == 1 ? "1 copy was written while macOS could not reach Exchange and may exist on this Mac only. The next sync that reaches Exchange makes it again."
-                 : "\(count) copies were written while macOS could not reach Exchange and may exist on this Mac only. The next sync that reaches Exchange makes them again.")
+            Text(count == 1 ? "1 copy has not reached Exchange and may exist on this Mac only. The next sync that reaches Exchange makes it again."
+                 : "\(count) copies have not reached Exchange and may exist on this Mac only. The next sync that reaches Exchange makes them again.")
                 .font(.caption).foregroundStyle(.orange)
         }
         if coordinator.unconfirmedCopies > 0 {
             let count = coordinator.unconfirmedCopies
-            Text(count == 1 ? "1 copy is not confirmed as sent to Exchange yet. The next sync looks again."
-                 : "\(count) copies are not confirmed as sent to Exchange yet. The next sync looks again.")
+            Text(count == 1 ? "1 copy is not confirmed as arrived at Exchange yet. The app looks again shortly."
+                 : "\(count) copies are not confirmed as arrived at Exchange yet. The app looks again shortly.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+        if let report = coordinator.lastReport, !report.dryRun, report.deferred > 0 {
+            let count = report.deferred
+            Text(count == 1 ? "1 new copy waits until Exchange has taken the first ones. The next sync goes on with it."
+                 : "\(count) new copies wait until Exchange has taken the first ones. The next sync goes on with them.")
+                .font(.caption).foregroundStyle(.orange)
         }
         ForEach(Array(coordinator.doubtfulWrites.suffix(5).enumerated()), id: \.offset) { _, action in
             Text("May not have reached Exchange: \(action). Compare this event with Outlook.")
@@ -870,7 +876,7 @@ struct AdvancedTab: View {
             } header: {
                 Text("Exchange account")
             } footer: {
-                Text("A copy written while macOS has lost the sign-in of an Exchange account stays on this Mac and is not sent later. So the app syncs only after macOS has reached Exchange, which it reads from the system log, and makes a copy again if the account dropped out while it was written. The log's wording is Apple's. Switch this off only if the check itself stops working, for example after a macOS update.")
+                Text("A copy written while macOS has lost the sign-in of an Exchange account stays on this Mac and is not sent later. So the app syncs only after macOS has come back from Exchange without an error. It lets new copies in a few at a time until one carries the server's id, and makes a copy again that did not arrive. It reads all this from Apple Calendar's own notes, whose names are Apple's. Switch this off only if the check itself stops working, for example after a macOS update.")
             }
             Section("Diagnostics") {
                 Picker("Log level", selection: coordinator.binding(\.logLevel)) {

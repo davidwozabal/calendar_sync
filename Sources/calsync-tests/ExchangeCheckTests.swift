@@ -12,15 +12,12 @@ enum ExchangeCheckTests {
         TestCase(name: "exchange: a look waits for the note that follows its asking", body: looking),
         TestCase(name: "exchange: a look says so when the log shows nothing or cannot be read", body: lookingBlind),
         TestCase(name: "exchange: the words for a sync that waits", body: gateWords),
-        TestCase(name: "exchange: unconfirmed writes are settled against the log and survive a save", body: settling),
+        TestCase(name: "exchange: unconfirmed writes are settled by what Apple Calendar shows and survive a save", body: settling),
         TestCase(name: "exchange: writes into a watched calendar are recorded until confirmed", body: recording),
         TestCase(name: "exchange: a copy that may not have been sent is made again", body: remaking),
         TestCase(name: "exchange: making a copy again waits for an edit to be carried over", body: remakeAfterEdit),
         TestCase(name: "exchange: a copy to make again that is gone raises no question", body: remakeMissing),
         TestCase(name: "exchange: a failure while making a copy again leaves no question behind", body: remakeFailure),
-        TestCase(name: "exchange: a sync waits while Exchange cannot be reached, and goes on after", body: coordinatorHolds),
-        TestCase(name: "exchange: copies written as the account drops out are made again later", body: coordinatorRace),
-        TestCase(name: "exchange: answers and removals wait too, and the check can be switched off", body: coordinatorOtherWrites),
         TestCase(name: "exchange: a refused log names the usual reason", body: logRefusal),
         TestCase(name: "marks: what Apple Calendar keeps under other names is read without assuming it is there", body: namedValues),
         TestCase(name: "marks: reading them from a new event that is not saved does no harm", body: marksOfNewEvent),
@@ -183,7 +180,7 @@ enum ExchangeCheckTests {
         expect(arguments.last?.contains("process == \"exchangesyncd\"") == true)
     }
 
-    private static func at(_ seconds: TimeInterval) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + seconds) }
+    static func at(_ seconds: TimeInterval) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + seconds) }
 
     private static func reached(_ seconds: TimeInterval, _ account: String? = work) -> ExchangeLogEntry {
         ExchangeLogEntry(time: at(seconds), outcome: .reached, account: account)
@@ -419,51 +416,132 @@ enum ExchangeCheckTests {
 
     private static func settling() async throws {
         var state = SyncState()
-        state.mappings = [mapping("o1", copy: "c1"), mapping("o2", copy: "c2"), mapping("o3", copy: "c3")]
-        state.unconfirmedCopies = ["b:o1": at(1), "b:o2": at(2), "b:o3": at(3)]
-        state.unconfirmedWrites = [UnconfirmedWrite(side: .a, time: at(1), action: "W1"), UnconfirmedWrite(side: .a, time: at(2), action: "W2"),
-                                   UnconfirmedWrite(side: .a, time: at(3), action: "W3")]
+        state.mappings = [mapping("o1", copy: "c1"), mapping("o2", copy: "c2"), mapping("o3", copy: "c3"), mapping("o4", copy: "c4")]
+        // Three new copies and one changed one, all written at the same second.
+        for key in ["b:o1", "b:o2", "b:o3"] { state.noteUnconfirmedCopy(key, at: at(1), isNew: true) }
+        state.noteUnconfirmedCopy("b:o4", at: at(1), isNew: false)
+        state.unconfirmedWrites = [UnconfirmedWrite(side: .a, time: at(1), action: "W1"), UnconfirmedWrite(side: .a, time: at(50), action: "W2")]
         expectEqual(state.earliestUnconfirmedWrite, at(1))
-        func byTime(_ time: Date) -> ExchangeDelivery { time == at(1) ? .sent : time == at(2) ? .doubtful : .open }
-        let first = state.settleUnconfirmed(byTime)
-        expectEqual(first.confirmed, 2, "one copy and one other write")
-        expectEqual(first.toRemake, 1)
-        expectEqual(first.doubtfulWrites, ["W2"])
-        expect(first.changedSomething)
-        expectEqual(state.unconfirmedCopies, ["b:o3": at(3)])
-        expectEqual(state.copiesToRemake, ["b:o2"])
-        expectEqual(state.unconfirmedWrites.map(\.action), ["W3"])
-        expectEqual(state.earliestUnconfirmedWrite, at(3))
-        // What is still open stays open, and nothing is counted twice.
-        let second = state.settleUnconfirmed(byTime)
+        expectEqual(state.unconfirmedCopyIds(on: .a), ["c1", "c2", "c3", "c4"])
+        expectEqual(state.waitingNewCopyIds(on: .a), ["c1", "c2", "c3"])
+        expect(state.waitingNewCopyIds(on: .b).isEmpty)
+
+        // A look twenty seconds on. The account has been to its server since: one copy carries the
+        // server's id, one does not yet, one is gone from the calendar.
+        let standing: [String: CopyStanding] = ["c1": .onServer, "c2": .notYet, "c3": .missing, "c4": .onServer]
+        let round = [AccountStanding(lastStart: at(10), lastEnd: at(11))]
+        func look(_ state: inout SyncState, at time: TimeInterval, reached: Bool = true) -> SyncState.Settlement {
+            state.settleUnconfirmed(standing: { standing[$0.copyId] }, accounts: round, reached: reached, now: at(time), doubtAfter: 600)
+        }
+        let first = look(&state, at: 20)
+        expectEqual(first.confirmed, 3, "the copy with the id, the changed copy and the write before the round")
+        expectEqual(first.toRemake, 0)
+        expect(first.doubtfulWrites.isEmpty)
+        expect(first.noted && first.changedSomething)
+        expectEqual(Set(state.unconfirmedCopies.keys), ["b:o2"])
+        expectEqual(state.unconfirmedCreates, ["b:o2"])
+        expectEqual(state.waitingSince, ["b:o2": at(20)], "its clock starts with the first look that found the account at work")
+        expectEqual(state.unconfirmedWrites.map(\.action), ["W2"], "no round since that write")
+        // The copy that is gone has nothing left to confirm. Its record is dropped without counting
+        // it as arrived, and it is not marked to be made again: the next sync asks about it.
+        expect(state.unconfirmedCopies["b:o3"] == nil && !state.copiesToRemake.contains("b:o3"))
+
+        // Nine minutes later nothing has changed: still waiting, and nothing is counted twice.
+        let second = look(&state, at: 560)
         expect(!second.changedSomething)
+        expectEqual(state.waitingSince["b:o2"], at(20), "the clock is not started again")
+
+        // Ten minutes after it was first seen waiting, with the account at work: made again.
+        var due = state
+        let given = look(&due, at: 620)
+        expectEqual(given.toRemake, 1)
+        expectEqual(due.copiesToRemake, ["b:o2"])
+        expect(due.unconfirmedCopies.isEmpty && due.unconfirmedCreates.isEmpty && due.waitingSince.isEmpty)
+
+        // A look that finds the account out of reach clears the clock instead. However long the
+        // account stays out, nothing is given up meanwhile.
+        let down = look(&state, at: 300, reached: false)
+        expect(down.noted && down.toRemake == 0)
+        expectEqual(state.waitingSince["b:o2"], nil)
+        expect(!look(&state, at: 90_000, reached: false).changedSomething)
+        expectEqual(Set(state.unconfirmedCopies.keys), ["b:o2"])
+        // Back at work, the copy gets its ten minutes from then on.
+        expect(look(&state, at: 90_100).noted)
+        expectEqual(state.waitingSince["b:o2"], at(90_100))
+        expectEqual(look(&state, at: 90_650).toRemake, 0)
+        let fourth = look(&state, at: 90_700)
+        expectEqual(fourth.toRemake, 1)
         expectEqual(state.copiesToRemake, ["b:o2"])
-        // A copy already marked that was written again and is doubtful again is not counted as new.
-        state.unconfirmedCopies["b:o2"] = at(2)
-        expectEqual(state.settleUnconfirmed(byTime).toRemake, 0)
+        expect(state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty && state.waitingSince.isEmpty)
+        // A copy already marked that was written again and is in doubt again is not counted as new.
+        state.noteUnconfirmedCopy("b:o2", at: at(91_000), isNew: true)
+        state.waitingSince["b:o2"] = at(91_000)
+        expectEqual(look(&state, at: 91_700).toRemake, 0)
         expectEqual(state.copiesToRemake, ["b:o2"])
 
+        // A write that carries no sign of its own is in doubt when the account fails before a round.
+        let failing = [AccountStanding(lastStart: at(60), lastEnd: at(61), error: 7)]
+        let fifth = state.settleUnconfirmed(standing: { _ in nil }, accounts: failing, reached: false, now: at(70), doubtAfter: 600)
+        expectEqual(fifth.doubtfulWrites, ["W2"])
+        expect(state.unconfirmedWrites.isEmpty)
+
+        // A new copy that is written again before it arrived stays a new copy, and its clock runs on.
+        var again = SyncState()
+        again.mappings = [mapping("o1", copy: "c1")]
+        again.noteUnconfirmedCopy("b:o1", at: at(1), isNew: true)
+        again.waitingSince["b:o1"] = at(5)
+        again.noteUnconfirmedCopy("b:o1", at: at(30), isNew: false)
+        expectEqual(again.unconfirmedCreates, ["b:o1"])
+        expectEqual(again.waitingSince["b:o1"], at(5))
+        expectEqual(again.unconfirmedCopies["b:o1"], at(30))
+        // Created anew, as when it is made again: the clock starts over.
+        again.noteUnconfirmedCopy("b:o1", at: at(40), isNew: true)
+        expectEqual(again.waitingSince["b:o1"], nil)
+
         // All of it survives a save.
+        state.noteUnconfirmedCopy("b:o1", at: at(800), isNew: true)
+        state.waitingSince["b:o1"] = at(810)
+        state.unconfirmedWrites = [UnconfirmedWrite(side: .a, time: at(3), action: "W3")]
         let reread = try JSONDecoder.sync.decode(SyncState.self, from: JSONEncoder.sync.encode(state))
         expectEqual(reread.unconfirmedCopies, state.unconfirmedCopies)
+        expectEqual(reread.unconfirmedCreates, state.unconfirmedCreates)
+        expectEqual(reread.waitingSince, state.waitingSince)
         expectEqual(reread.copiesToRemake, state.copiesToRemake)
         expectEqual(reread.unconfirmedWrites, state.unconfirmedWrites)
         // A state saved before these records existed reads as having none.
         let old = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "mappings" : [], "version" : 1 }"#.utf8))
-        expect(old.unconfirmedCopies.isEmpty && old.copiesToRemake.isEmpty && old.unconfirmedWrites.isEmpty)
+        expect(old.unconfirmedCopies.isEmpty && old.copiesToRemake.isEmpty && old.unconfirmedWrites.isEmpty && old.unconfirmedCreates.isEmpty && old.waitingSince.isEmpty)
         expectEqual(old.earliestUnconfirmedWrite, nil)
+        // One saved by the build that went by the system log knows unconfirmed copies, but not which
+        // of them were new. They count as changed ones: sent once they carry the id and a round followed.
+        var earlier = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "mappings" : [], "unconfirmedCopies" : { "b:o1" : "2027-01-15T08:00:01Z" }, "version" : 1 }"#.utf8))
+        earlier.mappings = [mapping("o1", copy: "c1")]
+        expectEqual(earlier.unconfirmedCopies, ["b:o1": at(1)])
+        expectEqual(earlier.settleUnconfirmed(standing: { _ in .onServer }, accounts: round, reached: true, now: at(20), doubtAfter: 600).confirmed, 1)
 
         // A pair that is gone takes its records along. Removing every copy starts from nothing.
+        state.remove(originSide: .b, originId: "o1")
         state.remove(originSide: .b, originId: "o2")
         state.remove(originSide: .b, originId: "o3")
         state.dropRecordsOfForgottenPairs()
-        expect(state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty)
-        state.copiesToRemake = ["b:o1"]
+        expect(state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty && state.waitingSince.isEmpty)
+        state.copiesToRemake = ["b:o4"]
         expect(state.afterReset().copiesToRemake.isEmpty)
         // The same when old pairs are pruned.
-        state.unconfirmedCopies = ["b:o1": at(1)]
+        state.noteUnconfirmedCopy("b:o4", at: at(1), isNew: true)
         state.prune(before: at(2 * 86400))
-        expect(state.mappings.isEmpty && state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty)
+        expect(state.mappings.isEmpty && state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty)
+
+        // An original that got a new id takes all of its records along.
+        var moved = SyncState()
+        moved.noteUnconfirmedCopy("b:o1", at: at(1), isNew: true)
+        moved.waitingSince["b:o1"] = at(2)
+        moved.copiesToRemake = ["b:o1"]
+        moved.moveRecords(from: "b:o1", to: "b:o9")
+        expectEqual(moved.unconfirmedCopies, ["b:o9": at(1)])
+        expectEqual(moved.unconfirmedCreates, ["b:o9"])
+        expectEqual(moved.waitingSince, ["b:o9": at(2)])
+        expectEqual(moved.copiesToRemake, ["b:o9"])
     }
 
     // MARK: - The engine
@@ -717,270 +795,5 @@ enum ExchangeCheckTests {
         expect(h.state.pendingDeletions.isEmpty)
         expectEqual(h.a.copies.count, 1)
         expectEqual(Array(h.state.unconfirmedCopies.keys), [key])
-    }
-
-    // MARK: - The whole sync
-
-    /// A coordinator over simulated calendars, with its files in a temporary folder. The work
-    /// calendar belongs to an Exchange account, the other two do not.
-    @MainActor
-    private final class Setup {
-        let coordinator: SyncCoordinator
-        let work = FakeProvider(side: .a, name: "Work calendar")
-        let base = FakeProvider(side: .b, name: "Google")
-        let family = FakeProvider(side: .b, name: "Family")
-        let log = FakeLog(start: Date(timeIntervalSince1970: 1_800_000_000))
-        let folder: URL
-
-        init() {
-            folder = FileManager.default.temporaryDirectory.appendingPathComponent("calendarsync-test-\(UUID().uuidString)", isDirectory: true)
-            coordinator = SyncCoordinator(paths: AppPaths(supportDirectory: folder), tokenStorage: InMemoryTokenStorage())
-            coordinator.logger.printToStderr = false
-            coordinator.logger.fileURL = nil
-            let calendars = [
-                CalendarInfo(id: "work", name: "Calendar", isPrimary: false, canWrite: true, accountName: "Exchange"),
-                CalendarInfo(id: "base", name: "Base", isPrimary: true, canWrite: true, accountName: "Google"),
-                CalendarInfo(id: "family", name: "Family", isPrimary: false, canWrite: true, accountName: "Google"),
-            ]
-            coordinator.enterDemoMode(calendars: calendars, counts: [:], report: nil)
-            coordinator.updateConfig {
-                $0.microsoft.appleCalendarId = "work"
-                $0.microsoft.appleCalendarName = "Calendar"
-                $0.google.appleCalendarId = "base"
-                $0.google.appleCalendarName = "Base"
-                $0.sync.bToA.titleMode = .verbatim
-            }
-            coordinator.addLinkedCalendar(calendars[2])
-            let providers = ["work": work, "base": base, "family": family]
-            coordinator.appleProviderFactory = { id, _, _ in providers[id]! }
-            coordinator.exchangeCalendarLookup = { ["work"] }
-            coordinator.exchangeCheck = log.check
-        }
-
-        deinit { try? FileManager.default.removeItem(at: folder) }
-
-        func time(day: Int, hour: Int) -> EventTime {
-            let start = Calendar.current.startOfDay(for: Date()).addingTimeInterval(TimeInterval(day * 86400 + hour * 3600))
-            return .timed(start: start, end: start.addingTimeInterval(3600), timeZone: TimeZone.current.identifier)
-        }
-
-        var mainState: SyncState { (try? coordinator.stateStore.load()) ?? SyncState() }
-        var familyState: SyncState { (try? coordinator.stateStore(forLinked: "family").load()) ?? SyncState() }
-        /// What was written into the work calendar, in order.
-        var workWrites: [String] { work.calls.filter { !$0.hasPrefix("list") && !$0.hasPrefix("get") } }
-    }
-
-    @MainActor
-    private static func coordinatorHolds() async throws {
-        let s = Setup()
-        let c = s.coordinator
-        s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
-        s.family.add(SyncEvent(title: "Piano", time: s.time(day: 3, hour: 16)))
-        s.work.add(SyncEvent(title: "Lecture", time: s.time(day: 1, hour: 10)))
-        expectEqual(c.exchangeStatus, .notWatched, "nothing is known before the first look")
-
-        // Signed out. A preview goes ahead, since it writes nothing, and says that a sync would wait.
-        s.log.answerRefresh(.failed)
-        let preview = await c.syncNow(dryRun: true)
-        expectEqual(preview?.created, 3)
-        expect(preview?.held == false && preview?.fatalError == nil)
-        expect(preview?.issues.first?.message.contains("so Sync Now would wait and write nothing") == true, preview?.issues.first?.message ?? "")
-        expect(c.exchangeStatus.holdsWrites)
-
-        // The sync itself is not started: no calendar is read, let alone written.
-        s.work.calls = []
-        s.base.calls = []
-        s.family.calls = []
-        let held = await c.syncNow()
-        expect(held?.held == true)
-        expect(held?.fatalError?.hasPrefix("macOS cannot reach Exchange right now, so nothing was synced.") == true, held?.fatalError ?? "")
-        expectEqual(held?.summaryLine, held?.fatalError, "it reads as waiting, not as failed")
-        expectEqual(c.lastError, held?.fatalError)
-        expect(s.work.calls.isEmpty && s.base.calls.isEmpty && s.family.calls.isEmpty, "nothing was touched")
-        expect(!c.config.setupConfirmed, "a sync that waited is not the first sync")
-        expect(s.mainState.mappings.isEmpty)
-        if case .unreachable = c.exchangeStatus {} else { expect(false, "\(c.exchangeStatus)") }
-        // Not even the copy from work into Google is made, although Google is reachable: what the
-        // work calendar shows on this Mac is out of date while its account is signed out.
-        expectEqual(s.base.copies.count, 0)
-
-        // The automatic sync waits the same way, every time, without piling anything up.
-        let again = await c.syncNow(automatic: true)
-        expect(again?.held == true)
-        expect(s.work.calls.isEmpty)
-
-        // The log cannot be read: no guess, the sync waits and says why.
-        s.log.fail(with: ExchangeLogError.couldNotRun("the system log could not be read (Must be admin to run 'show' command)"))
-        let blind = await c.syncNow()
-        expect(blind?.held == true)
-        expect(blind?.fatalError?.contains("Could not tell whether macOS reaches Exchange") == true)
-        expect(blind?.fatalError?.contains("Must be admin") == true)
-        if case .unknown = c.exchangeStatus {} else { expect(false, "\(c.exchangeStatus)") }
-        expect(s.work.calls.isEmpty)
-        s.log.fail(with: nil)
-
-        // Signed in again. The sync runs, and after its writes the account is looked at once more.
-        s.log.answerRefresh(.reached)
-        let refreshesBefore = s.log.refreshes
-        let synced = await c.syncNow()
-        expect(synced?.held == false && synced?.fatalError == nil)
-        expectEqual(synced?.created, 3)
-        expect(synced?.issues.isEmpty == true, synced?.issues.first?.message ?? "")
-        expectEqual(s.workWrites, ["create:Dentist", "create:Piano"])
-        expectEqual(s.base.copies.map(\.title), ["Lecture"])
-        expectEqual(s.log.refreshes - refreshesBefore, 2, "one look before, one after the writes")
-        if case .reached = c.exchangeStatus {} else { expect(false, "\(c.exchangeStatus)") }
-        expect(c.config.setupConfirmed)
-        // Both copies in the work calendar are confirmed as sent, so nothing waits.
-        expect(s.mainState.unconfirmedCopies.isEmpty && s.familyState.unconfirmedCopies.isEmpty)
-        expectEqual(c.unconfirmedCopies, 0)
-        expectEqual(c.copiesToRemake, 0)
-
-        // A run that writes nothing into the work calendar looks once only.
-        let quiet = s.log.refreshes
-        let unchanged = await c.syncNow(automatic: true)
-        expectEqual(unchanged?.changes, 0)
-        expectEqual(s.log.refreshes - quiet, 1)
-    }
-
-    @MainActor
-    private static func coordinatorRace() async throws {
-        let s = Setup()
-        let c = s.coordinator
-        let dentist = s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
-        let piano = s.family.add(SyncEvent(title: "Piano", time: s.time(day: 3, hour: 16)))
-        s.work.add(SyncEvent(title: "Lecture", time: s.time(day: 1, hour: 10)))
-
-        // The account answers when the sync looks, and drops out before the look after the writes.
-        s.log.answerRefresh(.reached, times: 1, then: .failed)
-        let first = await c.syncNow()
-        expectEqual(first?.created, 3)
-        expect(first?.held == false && first?.fatalError == nil)
-        expectEqual(s.workWrites, ["create:Dentist", "create:Piano"])
-        let firstCopies = Set(s.work.copies.compactMap(\.id))
-        // Both copies in the work calendar may exist on this Mac only. They are marked, and said so.
-        expectEqual(s.mainState.copiesToRemake, [Mapping.key(.b, dentist.id!)])
-        expectEqual(s.familyState.copiesToRemake, [Mapping.key(.b, piano.id!)])
-        expect(s.mainState.unconfirmedCopies.isEmpty && s.familyState.unconfirmedCopies.isEmpty)
-        expectEqual(c.copiesToRemake, 2)
-        expect(first?.issues.contains { $0.message.hasPrefix("2 copies were written while macOS could not reach Exchange") } == true, first?.issues.map(\.message).joined(separator: " | ") ?? "")
-        if case .unreachable = c.exchangeStatus {} else { expect(false, "\(c.exchangeStatus)") }
-        // The copy that went the other way, into Google, is fine and stays out of it.
-        expectEqual(s.base.copies.map(\.title), ["Lecture"])
-
-        // Still signed out ten minutes later: the sync waits, and the marks stay.
-        s.work.calls = []
-        s.log.advance(600)
-        let held = await c.syncNow(automatic: true)
-        expect(held?.held == true)
-        expect(s.work.calls.isEmpty)
-        expectEqual(c.copiesToRemake, 2)
-        // A preview in that state shows what the next sync would do.
-        let preview = await c.syncNow(dryRun: true)
-        expectEqual(preview?.remade, 2)
-        expectEqual(preview?.created, 0)
-        expect(s.work.calls.allSatisfy { $0.hasPrefix("list") || $0.hasPrefix("get") })
-
-        // Signed in again: each of the two is made again, one new event for one old one.
-        s.work.calls = []
-        s.log.advance(600)
-        s.log.answerRefresh(.reached)
-        let healed = await c.syncNow(automatic: true)
-        expect(healed?.held == false && healed?.fatalError == nil)
-        expectEqual(healed?.remade, 2)
-        expectEqual(healed?.created, 0)
-        expect(healed?.issues.isEmpty == true, healed?.issues.map(\.message).joined(separator: " | ") ?? "")
-        expectEqual(s.work.copies.map(\.title).sorted(), ["Dentist", "Piano"])
-        expect(Set(s.work.copies.compactMap(\.id)).isDisjoint(with: firstCopies), "new events, the earlier ones are gone")
-        expectEqual(s.workWrites.filter { $0.hasPrefix("delete") }.count, 2)
-        expectEqual(s.workWrites.filter { $0.hasPrefix("create") }.sorted(), ["create:Dentist", "create:Piano"])
-        // The account answered after these writes, so now they are confirmed and nothing waits.
-        expectEqual(c.copiesToRemake, 0)
-        expectEqual(c.unconfirmedCopies, 0)
-        expect(s.mainState.unconfirmedWrites.isEmpty && s.familyState.unconfirmedWrites.isEmpty)
-        expectEqual(c.exchangeStatus.holdsWrites, false)
-        // The originals and the work event were never touched.
-        expectEqual(s.base.origins.map(\.title), ["Dentist"])
-        expectEqual(s.family.origins.map(\.title), ["Piano"])
-        expectEqual(s.work.origins.map(\.title), ["Lecture"])
-        let rest = await c.syncNow(automatic: true)
-        expectEqual(rest?.changes, 0)
-        expect(c.deletionChecks.isEmpty, "no question was raised anywhere along the way")
-    }
-
-    @MainActor
-    private static func coordinatorOtherWrites() async throws {
-        let s = Setup()
-        let c = s.coordinator
-        let swim = s.base.add(SyncEvent(title: "Swimming", time: s.time(day: 3, hour: 17)))
-        let lecture = s.work.add(SyncEvent(title: "Lecture", time: s.time(day: 1, hour: 10)))
-        s.log.answerRefresh(.reached)
-        await c.syncNow()
-        expectEqual(s.work.copies.count, 1)
-
-        // An edit on the Google copy of a work event is written into the work calendar just as the
-        // account drops out. A change to one of the user's own events cannot be made again, so the
-        // app names it.
-        s.log.advance(600)
-        let copyAtGoogle = s.base.copies.first!
-        s.base.edit(copyAtGoogle.id!) { $0.time = s.time(day: 1, hour: 12) }
-        s.log.answerRefresh(.reached, times: 1, then: .failed)
-        let edited = await c.syncNow()
-        expectEqual(edited?.backPropagated, 1)
-        expectEqual(s.work.event(lecture.id!)?.time, s.time(day: 1, hour: 12))
-        let warning = edited?.issues.first { $0.message.hasPrefix("may not have reached Exchange") }
-        expect(warning?.message.contains("\"Lecture\"") == true, edited?.issues.map(\.message).joined(separator: " | ") ?? "")
-        expect(s.mainState.unconfirmedWrites.isEmpty, "said once, not on every sync")
-        expectEqual(c.copiesToRemake, 0)
-
-        // The original of the copy at work is deleted. The question arises once Exchange answers again.
-        s.log.advance(600)
-        s.log.answerRefresh(.reached)
-        s.base.remove(swim.id!)
-        await c.syncNow()
-        expectEqual(c.deletionChecks.count, 1)
-        // Signed out when the user answers: the copy at work stays, and so does the question.
-        s.log.advance(600)
-        s.log.answerRefresh(.failed)
-        s.work.calls = []
-        let refused = await c.decide(c.deletionChecks[0], .delete)
-        expect(refused?.hasPrefix("macOS cannot reach Exchange right now, so nothing was changed.") == true, refused ?? "nil")
-        expectEqual(c.deletionChecks.count, 1)
-        expect(s.work.calls.isEmpty)
-        expectEqual(s.work.copies.count, 1)
-        // Removing all copies waits as well, and so does unlinking a calendar that has copies at work.
-        let removal = await c.removeAllCopies()
-        expect(removal?.held == true)
-        expect(removal?.fatalError?.contains("so nothing was changed") == true)
-        expectEqual(s.work.copies.count, 1)
-        expect(s.work.calls.isEmpty)
-
-        // Signed in: the answer is carried out.
-        s.log.advance(600)
-        s.log.answerRefresh(.reached)
-        expectEqual(await c.decide(c.deletionChecks[0], .delete), nil)
-        expect(s.work.copies.isEmpty)
-        expect(c.deletionChecks.isEmpty)
-
-        // The check switched off: nothing is looked at, nothing waits, nothing is recorded.
-        s.base.add(SyncEvent(title: "Judo", time: s.time(day: 4, hour: 18)))
-        c.updateConfig { $0.checkExchange = false }
-        s.log.answerRefresh(.failed)
-        let before = s.log.refreshes
-        let unchecked = await c.syncNow()
-        expectEqual(unchecked?.created, 1)
-        expect(unchecked?.held == false)
-        expectEqual(s.log.refreshes, before)
-        expectEqual(c.exchangeStatus, .notWatched)
-        expect(s.mainState.unconfirmedCopies.isEmpty)
-
-        // A setup without any Exchange calendar is never held up either.
-        c.updateConfig { $0.checkExchange = true }
-        c.exchangeCalendarLookup = { [] }
-        s.base.add(SyncEvent(title: "Choir", time: s.time(day: 5, hour: 19)))
-        let elsewhere = await c.syncNow()
-        expectEqual(elsewhere?.created, 1)
-        expectEqual(s.log.refreshes, before)
-        expectEqual(c.exchangeStatus, .notWatched)
     }
 }

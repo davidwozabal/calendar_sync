@@ -37,6 +37,9 @@ public final class SyncEngine: @unchecked Sendable {
     private let foreignIds: [Side: Set<String>]
     private let extraForeign: [Side: [SyncEvent]]
     private let watched: Set<Side>
+    private let gates: [Side: CreateGate]
+    /// Sides for which this run has said that new copies are held back.
+    private var deferralSaid = Set<Side>()
     private let clock: @Sendable () -> Date
     /// How many writes this engine made into calendars whose account the app watches.
     public private(set) var watchedWrites = 0
@@ -50,8 +53,10 @@ public final class SyncEngine: @unchecked Sendable {
     ///     marker, and must still not be taken for an event of the user's.
     ///   - extraForeign: copies that pairs earlier in a dry run would have created.
     ///   - watchedSides: the sides whose calendar belongs to an account the app watches; see
-    ///     `ExchangeReach`. Every write there is recorded until it is known to have reached the
+    ///     `ExchangeWatch`. Every write there is recorded until it is known to have reached the
     ///     server, and a copy marked in `SyncState.copiesToRemake` is made again.
+    ///   - createGates: for such a side, what lets new copies in a few at a time until one of them
+    ///     is seen on the server; see `CreateGate`. A preview does not ask it.
     ///   - clock: gives the time of each such write. It has to be the clock the look at the account
     ///     goes by, because the two are compared.
     public init(
@@ -67,6 +72,7 @@ public final class SyncEngine: @unchecked Sendable {
         foreignIds: [Side: Set<String>] = [:],
         extraForeign: [Side: [SyncEvent]] = [:],
         watchedSides: Set<Side> = [],
+        createGates: [Side: CreateGate] = [:],
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.providers = [.a: providerA, .b: providerB]
@@ -80,6 +86,7 @@ public final class SyncEngine: @unchecked Sendable {
         self.foreignIds = foreignIds
         self.extraForeign = extraForeign
         self.watched = watchedSides
+        self.gates = createGates
         self.clock = clock
     }
 
@@ -459,7 +466,7 @@ public final class SyncEngine: @unchecked Sendable {
                 let stored = try await copyProvider.updateEvent(id: c.id!, with: expectedCopy(of: candidate), fields: [])
                 updated.copyId = stored.id ?? c.id!
                 state.upsert(updated)
-                noteCopyWritten(on: originSide.other, originKey: updated.originKey)
+                noteCopyWritten(on: originSide.other, originKey: updated.originKey, isNew: false)
                 save(&report)
             } catch {
                 issue(&report, side: originSide.other, subject: candidate.title, "could not update the copy's tag: \(describe(error))")
@@ -855,6 +862,7 @@ public final class SyncEngine: @unchecked Sendable {
     // MARK: - Write operations
 
     private func createCopy(_ provider: CalendarProvider, origin o: SyncEvent, expected: SyncEvent, originSide: Side, report: inout SyncReport, note: String?) async {
+        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else { return }
         let details = [note, "from \(providers[originSide]!.displayName)"].compactMap { $0 }
         let action = "Create copy of \(o.summaryLine) on \(provider.displayName) (\(details.joined(separator: ", ")))"
         report.actions.append(action)
@@ -871,7 +879,8 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
                                  originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
-            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!))
+            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
+            gates[originSide.other]?.created(copyId)
             report.created += 1
             save(&report)
         } catch {
@@ -890,7 +899,7 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
                                  originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), driftWrites: drift))
-            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!))
+            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: false)
             report.updated += 1
             save(&report)
         } catch {
@@ -964,7 +973,7 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: storedOrigin, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: storedCopy, includeAttendees: false),
                                  originStart: storedOrigin.time.startInstant, originTitle: storedOrigin.title, lastSyncedAt: Date()))
-            if copyWritten { noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, storedOrigin.id ?? o.id!)) }
+            if copyWritten { noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, storedOrigin.id ?? o.id!), isNew: false) }
             save(&report)
             return originIdChanged ? o.id! : nil
         } catch {
@@ -1008,11 +1017,23 @@ public final class SyncEngine: @unchecked Sendable {
     // MARK: - Watched accounts
 
     /// Records that a copy was written into a calendar whose account the app watches. It counts as
-    /// unconfirmed until the system log shows that the account reached its server afterwards.
-    private func noteCopyWritten(on side: Side, originKey: String) {
+    /// unconfirmed until it is seen to have reached the server; see `ExchangeWatch.delivery`.
+    private func noteCopyWritten(on side: Side, originKey: String, isNew: Bool) {
         guard watched.contains(side) else { return }
-        state.unconfirmedCopies[originKey] = writeTime()
+        state.noteUnconfirmedCopy(originKey, at: writeTime(), isNew: isNew)
         watchedWrites += 1
+    }
+
+    /// Whether one more copy may be created on `side` now; see `CreateGate`. A copy that may not is
+    /// counted as held back and left for a later sync, which finds its original without a copy.
+    private func mayCreate(on side: Side, provider: CalendarProvider, report: inout SyncReport) async -> Bool {
+        guard !options.dryRun, let gate = gates[side] else { return true }
+        if await gate.mayCreate() { return true }
+        report.deferred += 1
+        if deferralSaid.insert(side).inserted {
+            logger.warning("The first new copies on \(provider.displayName) have not reached the server yet. The others wait until they have.")
+        }
+        return false
     }
 
     /// The state is saved to the second, so the time is cut to the second here already. A write
@@ -1036,7 +1057,9 @@ public final class SyncEngine: @unchecked Sendable {
     /// new one is written, now that the account works. The outcome is the same whether or not the
     /// old one had reached the server.
     private func remakeCopy(_ provider: CalendarProvider, mapping m: Mapping, origin o: SyncEvent, copy c: SyncEvent?, expected: SyncEvent, originSide: Side, report: inout SyncReport) async {
-        let action = "Make copy of \(o.summaryLine) again on \(provider.displayName) (its account could not reach the server when it was written)"
+        // The new one is a new copy like any other, so the earlier one stays until it may be made.
+        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else { return }
+        let action = "Make copy of \(o.summaryLine) again on \(provider.displayName) (the earlier one did not reach the server)"
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.remade += 1; return }
@@ -1049,7 +1072,7 @@ public final class SyncEngine: @unchecked Sendable {
             // without a copy and makes one, which comes to the same.
             state.remove(originSide: originSide, originId: m.originId)
             state.copiesToRemake.remove(m.originKey)
-            state.unconfirmedCopies.removeValue(forKey: m.originKey)
+            state.forgetUnconfirmedCopy(m.originKey)
             save(&report)
             let stored = try await provider.createEvent(expected)
             guard let copyId = stored.id else { throw ProviderError.invalidResponse("created event has no id") }
@@ -1057,7 +1080,8 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
                                  originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
-            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!))
+            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
+            gates[originSide.other]?.created(copyId)
             report.remade += 1
             save(&report)
         } catch {

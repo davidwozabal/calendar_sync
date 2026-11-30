@@ -57,7 +57,7 @@ public final class SyncCoordinator: ObservableObject {
     /// Incremented for every log entry so views can refresh.
     @Published public private(set) var logTick: Int = 0
     /// Whether macOS reaches Exchange, for the calendars of the sync that belong to an Exchange
-    /// account. The app writes into those only while it does; see `ExchangeReach`.
+    /// account. The app writes into those only while it does; see `ExchangeWatch`.
     @Published public private(set) var exchangeStatus: ExchangeStatus = .notWatched
     /// Copies in such a calendar that are not known to have reached the server yet, and copies
     /// that will be made again because they may not have, over all pairs.
@@ -67,6 +67,8 @@ public final class SyncCoordinator: ObservableObject {
     /// macOS lost its line to Exchange at that moment. They cannot be made again, so each one is
     /// named, as the log words it. Collected while the app runs.
     @Published public private(set) var doubtfulWrites: [String] = []
+    /// Other writes into such a calendar that wait for their confirmation, over all pairs.
+    public private(set) var unconfirmedWrites = 0
 
     public let paths: AppPaths
     public let logger: MemoryLogger
@@ -77,20 +79,26 @@ public final class SyncCoordinator: ObservableObject {
     public var openURL: @Sendable (URL) -> Void = { url in
         DispatchQueue.main.async { NSWorkspace.shared.open(url) }
     }
-    /// How the app looks at the Exchange accounts. Set in `init`; a test puts its own in.
-    public var exchangeCheck: ExchangeAccountCheck
+    /// How the app looks at the Exchange accounts and at what it wrote into their calendars. Set in
+    /// `init`; a test puts its own in.
+    public var exchangeWatch: ExchangeWatch
     /// The calendars that belong to an Exchange account, in place of asking Apple Calendar. For tests.
     public var exchangeCalendarLookup: (@Sendable () async -> Set<String>)?
     /// Makes a calendar reached through Apple Calendar. A test puts simulated calendars in.
     public var appleProviderFactory: ((_ calendarId: String, _ side: Side, _ displayName: String) -> CalendarProvider)?
     /// After a sync that wrote into an Exchange calendar, the app waits this long before it looks
-    /// whether the account still reaches its server. macOS sends a new event within a few seconds.
+    /// whether the writes have arrived. macOS sends a new event within seconds when it is asked to.
     public var confirmationDelay: TimeInterval = 6
+    /// While something still waits for its confirmation after that, the app looks again after each
+    /// of these times. Every look asks macOS to go to its server, which is also what gets a waiting
+    /// copy sent. Empty for no further looks.
+    public var followUpDelays: [TimeInterval] = [20, 60, 180]
 
     private let tokenStorage: TokenStorage
     private var microsoftSession: OAuthSession?
     private var googleSession: OAuthSession?
     private var schedulerTask: Task<Void, Never>?
+    private var followUpTask: Task<Void, Never>?
     /// Set while a sync asked for during a run is waiting; false if any such request was manual.
     private var queuedRunIsAutomatic: Bool?
     /// See `enterDemoMode`.
@@ -105,7 +113,7 @@ public final class SyncCoordinator: ObservableObject {
         self.logger = MemoryLogger(capacity: 3000, minimumLevel: cfg.logLevel, printToStderr: true, fileURL: paths.logURL)
         self.tokenStorage = tokenStorage ?? KeychainTokenStorage(service: Self.keychainService)
         let events = eventStore
-        self.exchangeCheck = ExchangeAccountCheck(refresh: { await events.refreshSources() })
+        self.exchangeWatch = .live(store: events)
         rebuildSessions()
         logger.onEntry = { [weak self] _ in
             DispatchQueue.main.async { self?.logTick &+= 1 }
@@ -175,9 +183,11 @@ public final class SyncCoordinator: ObservableObject {
         var checks: [DeletionCheck] = []
         var unconfirmed = 0
         var toRemake = 0
+        var otherWrites = 0
         func collect(_ state: SyncState, pairId: String, otherCalendar: String) {
             unconfirmed += state.unconfirmedCopies.count
             toRemake += state.copiesToRemake.count
+            otherWrites += state.unconfirmedWrites.count
             let names: [Side: String] = [.a: "the work calendar", .b: otherCalendar]
             checks += state.pendingDeletions.map {
                 DeletionCheck(pairId: pairId, entry: $0, remainingCalendar: names[$0.remainingSide]!, deletedCalendar: names[$0.remainingSide.other]!)
@@ -197,6 +207,7 @@ public final class SyncCoordinator: ObservableObject {
         if checks != deletionChecks { deletionChecks = checks }
         if unconfirmed != unconfirmedCopies { unconfirmedCopies = unconfirmed }
         if toRemake != copiesToRemake { copiesToRemake = toRemake }
+        unconfirmedWrites = otherWrites
     }
 
     public func stateStore(forLinked id: String) -> SyncStateStore {
@@ -357,7 +368,8 @@ public final class SyncCoordinator: ObservableObject {
 
     /// The pair of the work calendar (side a) and one linked calendar (side b). It has its own state
     /// and its own marker, so that the pairs cannot mistake each other's copies.
-    private func linkedEngine(_ row: LinkedCalendar, options: SyncOptions, state: SyncState, planned: [SyncEvent], watched: Set<String>) -> SyncEngine {
+    private func linkedEngine(_ row: LinkedCalendar, options: SyncOptions, state: SyncState, planned: [SyncEvent], watched: Set<String>,
+                              gates: [String: CreateGate] = [:]) -> SyncEngine {
         let work = appleProvider(config.microsoft.appleCalendarId ?? "", side: .a, displayName: workDisplayName)
         let other = appleProvider(row.appleCalendarId, side: .b, displayName: row.appleCalendarName)
         let store = stateStore(forLinked: row.id)
@@ -365,7 +377,8 @@ public final class SyncCoordinator: ObservableObject {
                           options: options.forLinkedCalendar(toWork: row.effectiveToWork, fromWork: row.effectiveFromWork),
                           state: state, persist: { try store.save($0) }, logger: logger, namespace: row.id,
                           foreignIds: [.a: workCopies(ofPairsOtherThan: row.id)], extraForeign: [.a: planned],
-                          watchedSides: watchedSides(other: row.appleCalendarId, in: watched), clock: exchangeCheck.now)
+                          watchedSides: watchedSides(other: row.appleCalendarId, in: watched),
+                          createGates: sideGates(other: row.appleCalendarId, from: gates), clock: exchangeWatch.now)
     }
 
     // MARK: - Exchange accounts
@@ -399,15 +412,42 @@ public final class SyncCoordinator: ObservableObject {
         config.google.connection == .appleCalendar ? config.google.appleCalendarId : nil
     }
 
-    private var allStateStores: [SyncStateStore] {
-        [stateStore] + config.linked.map { stateStore(forLinked: $0.id) }
+    /// The calendar of each side of a pair, for the sides that come through Apple Calendar: the work
+    /// calendar is side a, `other` side b.
+    private func calendarIds(other: String?) -> [Side: String] {
+        var ids: [Side: String] = [:]
+        if config.microsoft.connection == .appleCalendar, let id = config.microsoft.appleCalendarId { ids[.a] = id }
+        if let other { ids[.b] = other }
+        return ids
     }
 
-    private func earliestUnconfirmedWrite() -> Date? {
-        allStateStores.compactMap { store -> Date? in
-            guard FileManager.default.fileExists(atPath: store.url.path) else { return nil }
-            return (try? store.load())?.earliestUnconfirmedWrite
-        }.min()
+    /// Every pair's saved state with the calendars of its two sides.
+    private var pairStores: [(store: SyncStateStore, calendars: [Side: String])] {
+        [(stateStore, calendarIds(other: mainWatchedOther))] + config.linked.map { (stateStore(forLinked: $0.id), calendarIds(other: $0.appleCalendarId)) }
+    }
+
+    /// The gates of a pair's sides, out of those made for the watched calendars.
+    private func sideGates(other: String?, from gates: [String: CreateGate]) -> [Side: CreateGate] {
+        var result: [Side: CreateGate] = [:]
+        for (side, id) in calendarIds(other: other) { if let gate = gates[id] { result[side] = gate } }
+        return result
+    }
+
+    /// One gate for each watched calendar; see `CreateGate`. It starts out knowing the new copies
+    /// of earlier syncs that still wait for their confirmation, whichever pair made them.
+    private func createGates(for watched: Set<String>) -> [String: CreateGate] {
+        guard !watched.isEmpty else { return [:] }
+        var waiting: [String: [String]] = [:]
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            guard let state = try? pair.store.load(), !state.unconfirmedCreates.isEmpty else { continue }
+            for (side, id) in pair.calendars where watched.contains(id) { waiting[id, default: []] += state.waitingNewCopyIds(on: side) }
+        }
+        let watch = exchangeWatch
+        var gates: [String: CreateGate] = [:]
+        for id in watched {
+            gates[id] = CreateGate(waiting: waiting[id] ?? [], confirm: { await watch.waitForAny(of: $0) })
+        }
+        return gates
     }
 
     /// What one look at the Exchange accounts came to.
@@ -419,6 +459,8 @@ public final class SyncCoordinator: ObservableObject {
         var doubtfulWrites: [String] = []
         /// Copies newly marked to be made again.
         var toRemake = 0
+        /// Earlier writes now known to have arrived.
+        var confirmed = 0
 
         func hold(_ purpose: ExchangeGate.Purpose) -> String? {
             watched.isEmpty ? nil : ExchangeGate.holdMessage(for: reach, purpose: purpose)
@@ -427,9 +469,8 @@ public final class SyncCoordinator: ObservableObject {
 
     /// Looks whether macOS reaches Exchange, before anything is written into a calendar of an
     /// Exchange account. With `settling`, also brings the record of earlier writes up to date:
-    /// those the account has sent since are confirmed, and copies written while it could not reach
-    /// its server are marked to be made again. Call only while `isSyncing` is set, so that no
-    /// engine is writing the same records.
+    /// those that have arrived are confirmed, and copies that did not arrive are marked to be made
+    /// again. Call only while `isSyncing` is set, so that no engine is writing the same records.
     private func lookAtExchange(settling: Bool) async -> ExchangeLook {
         var result = ExchangeLook()
         result.watched = await watchedCalendarIds()
@@ -437,7 +478,7 @@ public final class SyncCoordinator: ObservableObject {
             if exchangeStatus != .notWatched { exchangeStatus = .notWatched }
             return result
         }
-        let look = await exchangeCheck.look(earliestWrite: settling ? earliestUnconfirmedWrite() : nil)
+        let look = await exchangeWatch.look(calendars: result.watched)
         result.reach = look.reach
         let status = ExchangeStatus(look.reach, checkedAt: look.asked)
         if !status.isSameKind(as: exchangeStatus) {
@@ -453,16 +494,26 @@ public final class SyncCoordinator: ObservableObject {
             }
         }
         exchangeStatus = status
-        if settling { settle(with: look.entries, into: &result) }
+        if settling { await settle(with: look, into: &result) }
         return result
     }
 
-    private func settle(with entries: [ExchangeLogEntry], into result: inout ExchangeLook) {
-        guard !entries.isEmpty else { return }
-        var confirmed = 0
-        for store in allStateStores where FileManager.default.fileExists(atPath: store.url.path) {
-            guard var state = try? store.load(), state.earliestUnconfirmedWrite != nil else { continue }
-            let outcome = state.settleUnconfirmed { ExchangeLog.delivery(ofWriteAt: $0, entries: entries) }
+    private func settle(with look: ExchangeWatch.Look, into result: inout ExchangeLook) async {
+        var open: [(store: SyncStateStore, state: SyncState)] = []
+        var ids: [String] = []
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            guard let state = try? pair.store.load(), state.earliestUnconfirmedWrite != nil else { continue }
+            open.append((pair.store, state))
+            for (side, id) in pair.calendars where result.watched.contains(id) { ids += state.unconfirmedCopyIds(on: side) }
+        }
+        guard !open.isEmpty else { return }
+        // How each waiting copy stands with the server, asked in one go.
+        let standing = ids.isEmpty ? [:] : await exchangeWatch.copies(ids)
+        let now = exchangeWatch.now()
+        for (store, loaded) in open {
+            var state = loaded
+            let outcome = state.settleUnconfirmed(standing: { standing[$0.copyId] }, accounts: look.accounts, reached: look.reach.isReached,
+                                                  now: now, doubtAfter: exchangeWatch.doubtAfter)
             guard outcome.changedSomething else { continue }
             do {
                 try store.save(state)
@@ -470,29 +521,59 @@ public final class SyncCoordinator: ObservableObject {
                 logger.error("Could not save state: \(error.localizedDescription)")
                 continue
             }
-            confirmed += outcome.confirmed
+            result.confirmed += outcome.confirmed
             result.toRemake += outcome.toRemake
             result.doubtfulWrites += outcome.doubtfulWrites
         }
         if !result.doubtfulWrites.isEmpty { doubtfulWrites += result.doubtfulWrites }
-        if confirmed > 0 { logger.debug("\(confirmed) earlier writes into an Exchange calendar are confirmed as sent") }
+        if result.confirmed > 0 { logger.info("\(result.confirmed) earlier writes into an Exchange calendar have reached the server") }
         if result.toRemake > 0 {
-            logger.warning("\(result.toRemake) copies were written while macOS could not reach Exchange, so they may exist on this Mac only. The app makes them again as soon as Exchange is reached.")
+            logger.warning("\(result.toRemake) copies have not reached Exchange, so they may exist on this Mac only. The next sync makes them again.")
         }
         for action in result.doubtfulWrites {
-            logger.warning("May not have reached Exchange, because macOS lost its line to the server at that moment: \(action). Compare this event with Outlook.")
+            logger.warning("May not have reached Exchange, because macOS lost its line to the server right after: \(action). Compare this event with Outlook.")
         }
     }
 
     /// The same findings as lines for a sync's report.
     private func issues(from look: ExchangeLook) -> [SyncIssue] {
         var issues = look.doubtfulWrites.map {
-            SyncIssue(side: nil, subject: "Exchange", message: "may not have reached Exchange, because macOS lost its line to the server at that moment: \($0). Compare this event with Outlook.")
+            SyncIssue(side: nil, subject: "Exchange", message: "may not have reached Exchange, because macOS lost its line to the server right after: \($0). Compare this event with Outlook.")
         }
         if look.toRemake > 0 {
-            issues.append(SyncIssue(side: nil, subject: "Exchange", message: "\(look.toRemake) copies were written while macOS could not reach Exchange, so they may exist on this Mac only. The app makes them again as soon as Exchange is reached."))
+            issues.append(SyncIssue(side: nil, subject: "Exchange", message: "\(look.toRemake) copies have not reached Exchange, so they may exist on this Mac only. The next sync makes them again."))
         }
         return issues
+    }
+
+    /// Looks once more at what still waits for its confirmation, outside a sync. Asking macOS to go
+    /// to its server is also what gets a waiting copy sent. Nothing else is read or written: copies
+    /// that a sync held back are made by the next sync, which runs under the usual conditions.
+    /// Returns whether anything still waits.
+    @discardableResult
+    public func lookAtWaitingWrites() async -> Bool {
+        guard !isSyncing else { return true }
+        guard unconfirmedCopies > 0 || unconfirmedWrites > 0 else { return false }
+        isSyncing = true
+        defer { finishRun() }
+        _ = await lookAtExchange(settling: true)
+        refreshStateSummary()
+        return unconfirmedCopies > 0 || unconfirmedWrites > 0
+    }
+
+    /// Starts the further looks after a sync that left something waiting.
+    private func scheduleFollowUps() {
+        followUpTask?.cancel()
+        followUpTask = nil
+        let delays = followUpDelays
+        guard !delays.isEmpty, unconfirmedCopies > 0 || unconfirmedWrites > 0 else { return }
+        followUpTask = Task { [weak self] in
+            for delay in delays {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                if await !self.lookAtWaitingWrites() { return }
+            }
+        }
     }
 
     private func existingAppleCalendarIds() async -> Set<String>? {
@@ -632,7 +713,7 @@ public final class SyncCoordinator: ObservableObject {
                     engine = SyncEngine(providerA: providerA, providerB: providerB, options: config.sync, state: state,
                                         persist: { try store.save($0) }, logger: logger,
                                         foreignIds: [.a: workCopies(ofPairsOtherThan: Self.mainPairId)],
-                                        watchedSides: watchedSides(other: mainWatchedOther, in: exchange.watched), clock: exchangeCheck.now)
+                                        watchedSides: watchedSides(other: mainWatchedOther, in: exchange.watched), clock: exchangeWatch.now)
                 } else {
                     guard let row = config.linked.first(where: { $0.id == pairId }) else { problem = problem ?? "That calendar is no longer set up."; continue }
                     var state = loadState(stateStore(forLinked: row.id))
@@ -646,6 +727,9 @@ public final class SyncCoordinator: ObservableObject {
             }
         }
         refreshStateSummary()
+        // A deletion in an Exchange calendar is confirmed by the account's next round. Looking soon
+        // sees that round, before a later failure could cast doubt on what has long been sent.
+        scheduleFollowUps()
         return problem
     }
 
@@ -752,6 +836,8 @@ public final class SyncCoordinator: ObservableObject {
                 return report
             }
             var watchedWrites = 0
+            // New copies go into an Exchange calendar a few at a time until one is seen on the server.
+            let gates = options.dryRun ? [:] : createGates(for: exchange.watched)
             let (providerA, providerB) = try makeProviders()
             // Copies that pairs earlier in a preview would put into the work calendar.
             var planned: [SyncEvent] = []
@@ -763,7 +849,8 @@ public final class SyncCoordinator: ObservableObject {
                 let engine = SyncEngine(providerA: providerA, providerB: providerB, options: options, state: mainState,
                                         persist: { try store.save($0) }, logger: logger,
                                         foreignIds: [.a: workCopies(ofPairsOtherThan: Self.mainPairId)],
-                                        watchedSides: watchedSides(other: mainWatchedOther, in: exchange.watched), clock: exchangeCheck.now)
+                                        watchedSides: watchedSides(other: mainWatchedOther, in: exchange.watched),
+                                        createGates: sideGates(other: mainWatchedOther, from: gates), clock: exchangeWatch.now)
                 report = await engine.run()
                 planned = engine.plannedCopies[.a] ?? []
                 watchedWrites += engine.watchedWrites
@@ -783,7 +870,7 @@ public final class SyncCoordinator: ObservableObject {
                     var part: SyncReport
                     var state = loadState(stateStore(forLinked: row.id))
                     if state.bind(to: [workKey, "apple:\(row.appleCalendarId)"]) {
-                        let engine = linkedEngine(row, options: options, state: state, planned: planned, watched: exchange.watched)
+                        let engine = linkedEngine(row, options: options, state: state, planned: planned, watched: exchange.watched, gates: gates)
                         part = await engine.run()
                         planned += engine.plannedCopies[.a] ?? []
                         watchedWrites += engine.watchedWrites
@@ -812,9 +899,9 @@ public final class SyncCoordinator: ObservableObject {
             }
             report.issues += issues(from: exchange)
             if watchedWrites > 0, !options.dryRun {
-                // Did the account still reach its server after the writes? If so they are confirmed.
-                // If not, the copies among them are marked, and a later sync makes them again.
-                await exchangeCheck.sleep(confirmationDelay)
+                // Have the writes arrived? Those that have are confirmed. The others wait, and the
+                // app looks again shortly.
+                await exchangeWatch.sleep(confirmationDelay)
                 let after = await lookAtExchange(settling: true)
                 report.issues += issues(from: after)
                 report.finished = Date()
@@ -822,6 +909,7 @@ public final class SyncCoordinator: ObservableObject {
             lastReport = report
             lastError = report.fatalError ?? report.issues.first.map { "\($0.subject): \($0.message)" }
             refreshStateSummary()
+            if !options.dryRun { scheduleFollowUps() }
             if !options.dryRun, report.fatalError == nil, !config.setupConfirmed {
                 updateConfig { $0.setupConfirmed = true }
             }

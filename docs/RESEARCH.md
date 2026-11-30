@@ -216,6 +216,34 @@ held 43 events from the Google calendar, left by an earlier chain of two sync to
 calendar. Writing copies without checking would have duplicated them, and a chain still running would
 have closed a circle.
 
+## 6b. How the app tells that a copy has reached Exchange
+
+Writing through EventKit lands in the calendar on the Mac, and macOS sends it on. When an Exchange
+account has lost its sign-in, the copies written meanwhile stay on the Mac for good: on a real Mac
+they were still missing on the server hours after the sign-in was back. The public interface shows
+no difference between an event that was sent and one that was not. Two sources do:
+
+| Source | What it shows | Catch |
+|---|---|---|
+| The system log, process `exchangesyncd` | Every call to the server with its result | Reading it takes an administrator, and a successful call after a write does not mean that write went out |
+| Apple Calendar's own notes on accounts and events | When an account last set out for its server and came back, with what error; the server's id of an event | Their names are not documented, so they are read only where macOS offers them as plain values |
+
+The app goes by the second. What a real first sync of 16 new copies into an Exchange calendar showed,
+on macOS 26.7:
+
+- Every event that came from the server carries a server id of 152 characters. A copy has none when
+  it is written and gets one when the server has taken it. Nothing else changes: the public
+  identifiers stay the same, an Exchange event has no change tag, and the note of changed fields is
+  set on every Exchange event, sent or not.
+- Sending happens in rounds, not at once. No copy had its id 10 seconds after the write. 5 had it
+  after 15 seconds, the copies up to seven days ahead. 10 more got it only in the next round, nearly
+  three minutes later, which started when an app asked macOS to refresh. One took longer still.
+- So a round of the account after a write proves nothing about that write, and asking macOS to
+  refresh is what gets a waiting copy sent. The app asks after every sync until its copies carry ids.
+- The account's times of its last round move within a second of the asking. A connection to the
+  calendars that was opened earlier may still show the old times, so the app reads them through a
+  second connection that it empties before each look.
+
 ## 7. Deliberately left out / future work
 
 - Incremental reads (Graph `calendarView/delta`, Google `syncToken`) – only worthwhile for
@@ -224,7 +252,7 @@ have closed a circle.
   a whole series on the copy side.
 - Exchange on-premises through a direct EWS connection (Apple Calendar already reaches it).
 - Detecting that Apple Calendar has stopped updating a Google account. For Exchange accounts the
-  app reads the system log before every sync; see "Exchange sign-in" in the README.
+  app reads Apple Calendar's own notes before every sync; see "Exchange sign-in" in the README.
 - Fuzzy initial matching (title + start + end) to adopt copies made by another tool.
 - Notifications (user notification on sync errors), per-calendar colour mapping,
   multiple calendar pairs.

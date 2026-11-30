@@ -140,6 +140,81 @@ final class EventKitObserver: @unchecked Sendable {
     }
 }
 
+extension EventKitObserver {
+    /// An account's notes about its rounds with its server, as the check reads them.
+    static func standing(ofAccount account: NSObject) -> AccountStanding {
+        let start = NamedValue.read("lastSyncStartDate", from: account)
+        let end = NamedValue.read("lastSyncEndDate", from: account)
+        let error = NamedValue.read("lastSyncError", from: account)
+        // The check goes by all three. Where one is missing there is nothing to tell.
+        for value in [start, end, error] where value == .notOffered || value == .notPlain { return AccountStanding(offered: false) }
+        func date(_ value: NamedValue) -> Date? {
+            if case .date(let date) = value { return date }
+            return nil
+        }
+        let code: Int
+        switch error {
+        case .empty: code = 0
+        case .number(let number): code = number
+        case .error(_, let number): code = number == 0 ? -1 : number
+        default: code = -1 // Something is there that is not "no error".
+        }
+        return AccountStanding(offered: true, lastStart: date(start), lastEnd: date(end), error: code,
+                               isSyncing: NamedValue.read("isSyncing", from: account).numberValue == 1)
+    }
+
+    /// Whether an event carries the server's id. The id is a text. Nothing there means the server
+    /// has not taken the event, and anything else is not what the app knows, so it does not guess.
+    static func standing(ofEvent event: NSObject) -> CopyStanding {
+        switch NamedValue.read("externalID", from: event) {
+        case .text: return .onServer
+        case .empty: return .notYet
+        default: return .unknown
+        }
+    }
+
+    /// The accounts the calendars belong to, each once, read anew.
+    func accountStandings(ofCalendars ids: Set<String>) async -> [AccountStanding] {
+        await look { store in
+            var seen = Set<String>()
+            var result: [AccountStanding] = []
+            for id in ids.sorted() {
+                guard let source = store.calendar(withIdentifier: id)?.source, seen.insert(source.sourceIdentifier).inserted else { continue }
+                result.append(Self.standing(ofAccount: source))
+            }
+            return result
+        }
+    }
+
+    /// How the events with these ids stand with their server, read anew. The ids are the app's own,
+    /// which name one date of a repeating event by the event and the date.
+    func copyStandings(ofEvents ids: [String]) async -> [String: CopyStanding] {
+        guard !ids.isEmpty else { return [:] }
+        return await look { store in
+            var result: [String: CopyStanding] = [:]
+            for id in ids {
+                let identifier = EventKitMapping.parseEventId(id).identifier
+                result[id] = store.event(withIdentifier: identifier).map { Self.standing(ofEvent: $0) } ?? .missing
+            }
+            return result
+        }
+    }
+}
+
+public extension ExchangeWatch {
+    /// The watch over the calendars of macOS. `store` is the connection the sync uses, which is
+    /// asked to refresh. The reading goes through a connection of its own.
+    static func live(store: EventKitStore) -> ExchangeWatch {
+        ExchangeWatch(refresh: { await store.refreshSources() },
+                      accounts: { await EventKitObserver.shared.accountStandings(ofCalendars: $0) },
+                      copies: { await EventKitObserver.shared.copyStandings(ofEvents: $0) })
+    }
+
+    /// The same reading for a test or a report, from objects given by hand.
+    static func standing(ofAccount account: NSObject) -> AccountStanding { EventKitObserver.standing(ofAccount: account) }
+    static func standing(ofEvent event: NSObject) -> CopyStanding { EventKitObserver.standing(ofEvent: event) }
+}
+
 public extension EventKitDiagnostics {
     /// The names read from an account and from a calendar.
     static let sourceNames = ["syncs", "isSyncing", "lastSyncStartDate", "lastSyncEndDate", "lastSyncError", "lastSyncErrorUserInfo", "syncError", "sourceError", "sourceOrEventError"]

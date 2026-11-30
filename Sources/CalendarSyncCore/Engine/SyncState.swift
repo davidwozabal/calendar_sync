@@ -110,7 +110,7 @@ public enum DeletionDecision: String, Codable, Sendable {
 }
 
 /// A change to one of the user's own events, or a deletion, in a calendar whose account the app
-/// watches; see `ExchangeReach`. Unlike a copy it cannot be made again. If it turns out that it
+/// watches; see `ExchangeWatch`. Unlike a copy it cannot be made again. If it turns out that it
 /// may not have left this Mac, all the app can do is say so.
 public struct UnconfirmedWrite: Codable, Hashable, Sendable {
     public var side: Side
@@ -150,8 +150,15 @@ public struct SyncState: Codable, Sendable {
     /// Copies written into a calendar whose account the app watches, by the key of their original,
     /// with the time of the write. They are not known to have reached the server yet.
     public var unconfirmedCopies: [String: Date] = [:]
-    /// Copies to make again, by the key of their original. Their account could not reach its server
-    /// around the time they were written, so they may exist on this Mac only.
+    /// Those of them that the app created, as opposed to changed. A new copy has arrived when it
+    /// carries the server's id, which a changed one carried before.
+    public var unconfirmedCreates: Set<String> = []
+    /// When the app first saw such a copy without the server's id while its account was at work.
+    /// From then on the copy has a set time to arrive before it is made again. A look that finds
+    /// the account out of reach clears it, so that the time starts over when the account is back.
+    public var waitingSince: [String: Date] = [:]
+    /// Copies to make again, by the key of their original. They did not reach the server, so they
+    /// may exist on this Mac only.
     public var copiesToRemake: Set<String> = []
     /// Other writes into such a calendar that are not known to have reached the server yet.
     public var unconfirmedWrites: [UnconfirmedWrite] = []
@@ -174,6 +181,8 @@ public struct SyncState: Codable, Sendable {
         keptCopies = try c.decodeIfPresent([String: Date].self, forKey: .keptCopies) ?? keptCopies
         keptLinks = try c.decodeIfPresent([String: Date].self, forKey: .keptLinks) ?? keptLinks
         unconfirmedCopies = try c.decodeIfPresent([String: Date].self, forKey: .unconfirmedCopies) ?? unconfirmedCopies
+        unconfirmedCreates = try c.decodeIfPresent(Set<String>.self, forKey: .unconfirmedCreates) ?? unconfirmedCreates
+        waitingSince = try c.decodeIfPresent([String: Date].self, forKey: .waitingSince) ?? waitingSince
         copiesToRemake = try c.decodeIfPresent(Set<String>.self, forKey: .copiesToRemake) ?? copiesToRemake
         unconfirmedWrites = try c.decodeIfPresent([UnconfirmedWrite].self, forKey: .unconfirmedWrites) ?? unconfirmedWrites
     }
@@ -261,18 +270,49 @@ public struct SyncState: Codable, Sendable {
     public mutating func moveRecords(from oldKey: String, to newKey: String) {
         guard oldKey != newKey else { return }
         if let time = unconfirmedCopies.removeValue(forKey: oldKey) { unconfirmedCopies[newKey] = time }
+        if unconfirmedCreates.remove(oldKey) != nil { unconfirmedCreates.insert(newKey) }
+        if let time = waitingSince.removeValue(forKey: oldKey) { waitingSince[newKey] = time }
         if copiesToRemake.remove(oldKey) != nil { copiesToRemake.insert(newKey) }
     }
 
     /// Drops what is recorded about copies whose pair no longer exists.
     public mutating func dropRecordsOfForgottenPairs() {
-        guard !unconfirmedCopies.isEmpty || !copiesToRemake.isEmpty else { return }
+        guard !unconfirmedCopies.isEmpty || !copiesToRemake.isEmpty || !unconfirmedCreates.isEmpty || !waitingSince.isEmpty else { return }
         let keys = Set(mappings.map(\.originKey))
         unconfirmedCopies = unconfirmedCopies.filter { keys.contains($0.key) }
         copiesToRemake.formIntersection(keys)
+        // The two that say more about an unconfirmed copy go with it.
+        unconfirmedCreates = unconfirmedCreates.filter { unconfirmedCopies[$0] != nil }
+        waitingSince = waitingSince.filter { unconfirmedCopies[$0.key] != nil }
     }
 
-    /// What settling the unconfirmed writes against the system log came to.
+    /// Records that a copy was written into a watched calendar at `time`, by the key of its original.
+    public mutating func noteUnconfirmedCopy(_ key: String, at time: Date, isNew: Bool) {
+        unconfirmedCopies[key] = time
+        if isNew {
+            unconfirmedCreates.insert(key)
+            waitingSince.removeValue(forKey: key)
+        }
+    }
+
+    /// Drops the record of an unconfirmed copy: it has arrived, or it is given up.
+    public mutating func forgetUnconfirmedCopy(_ key: String) {
+        unconfirmedCopies.removeValue(forKey: key)
+        unconfirmedCreates.remove(key)
+        waitingSince.removeValue(forKey: key)
+    }
+
+    /// The copies on `side` that wait for their confirmation, by event id.
+    public func unconfirmedCopyIds(on side: Side) -> [String] {
+        mappings.filter { $0.copySide == side && unconfirmedCopies[$0.originKey] != nil }.map(\.copyId).sorted()
+    }
+
+    /// Of those, the ones the app created.
+    public func waitingNewCopyIds(on side: Side) -> [String] {
+        mappings.filter { $0.copySide == side && unconfirmedCopies[$0.originKey] != nil && unconfirmedCreates.contains($0.originKey) }.map(\.copyId).sorted()
+    }
+
+    /// What settling the unconfirmed writes came to.
     public struct Settlement: Equatable, Sendable {
         /// Writes now known to have been sent, copies and others.
         public var confirmed = 0
@@ -280,23 +320,54 @@ public struct SyncState: Codable, Sendable {
         public var toRemake = 0
         /// Other writes that may not have left this Mac, as the log worded them.
         public var doubtfulWrites: [String] = []
+        /// Something else changed that is worth saving: the clock of a waiting copy was started or
+        /// cleared, or the record of a copy that is gone was dropped.
+        public var noted = false
 
         public init() {}
 
-        public var changedSomething: Bool { confirmed > 0 || toRemake > 0 || !doubtfulWrites.isEmpty }
+        public var changedSomething: Bool { confirmed > 0 || toRemake > 0 || !doubtfulWrites.isEmpty || noted }
     }
 
-    /// Goes through the writes that wait for their confirmation. `delivery` says what the system
-    /// log shows for a write at the given time.
-    public mutating func settleUnconfirmed(_ delivery: (Date) -> ExchangeDelivery) -> Settlement {
+    /// Goes through the writes that wait for their confirmation; see `ExchangeWatch.delivery`.
+    ///
+    /// - Parameters:
+    ///   - standing: how the copy of a pair stands with its server, or nil if that was not looked up.
+    ///   - accounts: the accounts of the watched calendars, as they stand now.
+    ///   - reached: whether those accounts reach their server now.
+    public mutating func settleUnconfirmed(standing: (Mapping) -> CopyStanding?, accounts: [AccountStanding], reached: Bool,
+                                           now: Date, doubtAfter: TimeInterval) -> Settlement {
         var result = Settlement()
+        let pairs = Dictionary(mappings.map { ($0.originKey, $0) }, uniquingKeysWith: { first, _ in first })
         for (key, time) in unconfirmedCopies.sorted(by: { $0.key < $1.key }) {
-            switch delivery(time) {
+            let found = pairs[key].flatMap(standing)
+            let kind: ExchangeWatch.Kind = unconfirmedCreates.contains(key) ? .newCopy : .changedCopy
+            // Gone from the calendar: there is nothing left to confirm. Whether the user deleted it
+            // is for the next sync to deal with, which asks before it does anything. It is not
+            // counted as arrived, and it is never a reason to make the copy again.
+            if found == .missing {
+                forgetUnconfirmedCopy(key)
+                result.noted = true
+                continue
+            }
+            // The clock of a copy without the server's id runs while the account is seen at work,
+            // and starts over after a look that found the account out of reach.
+            if found == .notYet {
+                if reached, waitingSince[key] == nil {
+                    waitingSince[key] = now
+                    result.noted = true
+                } else if !reached, waitingSince[key] != nil {
+                    waitingSince[key] = nil
+                    result.noted = true
+                }
+            }
+            switch ExchangeWatch.delivery(of: kind, written: time, standing: found, accounts: accounts, reached: reached,
+                                          waitingSince: waitingSince[key], now: now, doubtAfter: doubtAfter) {
             case .sent:
-                unconfirmedCopies.removeValue(forKey: key)
+                forgetUnconfirmedCopy(key)
                 result.confirmed += 1
             case .doubtful:
-                unconfirmedCopies.removeValue(forKey: key)
+                forgetUnconfirmedCopy(key)
                 if copiesToRemake.insert(key).inserted { result.toRemake += 1 }
             case .open:
                 break
@@ -304,7 +375,8 @@ public struct SyncState: Codable, Sendable {
         }
         var open: [UnconfirmedWrite] = []
         for write in unconfirmedWrites {
-            switch delivery(write.time) {
+            switch ExchangeWatch.delivery(of: .other, written: write.time, standing: nil, accounts: accounts, reached: reached,
+                                          waitingSince: nil, now: now, doubtAfter: doubtAfter) {
             case .sent: result.confirmed += 1
             case .doubtful: result.doubtfulWrites.append(write.action)
             case .open: open.append(write)

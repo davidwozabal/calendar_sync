@@ -79,39 +79,7 @@ public final class EventKitCalendarProvider: CalendarProvider, @unchecked Sendab
             self.apply(event, to: e, fields: Set(CopyField.allCases), calendar: cal, isNew: true)
             try s.save(e, span: .thisEvent, commit: true)
             guard let stored = Self.event(from: e) else { throw ProviderError.invalidResponse("could not read the created event back") }
-            if cal.source?.sourceType == .exchange, let identifier = e.eventIdentifier {
-                self.noteMarks(ofNewEvent: identifier, atOnce: ServerMarks.line(for: e))
-            }
             return stored
-        }
-    }
-
-    private static let markCounter = MarkCounter()
-
-    private final class MarkCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = 0
-        func next() -> Int { lock.withLock { value += 1; return value } }
-    }
-
-    /// Writes into the log what Apple Calendar notes about a new event's standing with Exchange: at
-    /// once, and again over the next minute and a half, when macOS should have sent it. This only
-    /// observes. It shows whether those notes tell a sent event from an unsent one, which the app
-    /// cannot see through the public interface. The later looks go through a connection of their
-    /// own, so that they read what macOS holds at that moment and stay out of the sync's way. The
-    /// lines hold no title.
-    private func noteMarks(ofNewEvent identifier: String, atOnce: String) {
-        guard let logger else { return }
-        let number = Self.markCounter.next()
-        logger.info("Exchange mark \(number), at once: \(atOnce)")
-        Task.detached {
-            var waited: UInt64 = 0
-            for seconds: UInt64 in [3, 10, 30, 90] {
-                try? await Task.sleep(nanoseconds: (seconds - waited) * 1_000_000_000)
-                waited = seconds
-                let line = await EventKitObserver.shared.look { s in s.event(withIdentifier: identifier).map { ServerMarks.line(for: $0) } }
-                logger.info("Exchange mark \(number), after \(seconds) s: \(line ?? "not found under its id")")
-            }
         }
     }
 

@@ -74,5 +74,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// The app was opened while it is running, from Finder, Spotlight or with `open`. Its only way
+    /// in is the menu bar icon, and macOS leaves that out without a word when the bar is full, as
+    /// on a Mac with a camera housing in the screen. So opening the app again shows its window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !Diagnostics.isRequested else { return false }
+        AppDelegate.sharedCoordinator.logger.info("Opened again: showing the Settings window")
+        NSApp.activate(ignoringOtherApps: true)
+        DeletionNotifier.shared.openSettings?()
+        // macOS may decline to bring an app without a Dock icon forward. Its window goes to the
+        // front all the same, so that it does not open behind what is on the screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            for window in NSApp.windows where window.isVisible && window.styleMask.contains(.titled) { window.orderFrontRegardless() }
+        }
+        return false
+    }
 }
 

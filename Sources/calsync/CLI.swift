@@ -21,8 +21,8 @@ struct CalSyncCLI {
       calsync sync [--dry-run]               Run one sync
       calsync run                            Keep syncing on the configured interval
       calsync log [lines]                    Show the end of the log file
-      calsync exchange                       Say whether macOS reaches Exchange, from the system log
-      calsync exchange --write <time>        Say whether something written at that time (ISO 8601) was sent
+      calsync exchange                       What the system log says about reaching Exchange (needs an administrator)
+      calsync exchange --write <time>        The same for something written at that time (ISO 8601)
       calsync reset-state                    Forget event pairings (copies are re-linked next sync)
       calsync config-path                    Print where files live
     """

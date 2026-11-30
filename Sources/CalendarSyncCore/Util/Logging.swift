@@ -60,14 +60,16 @@ public final class MemoryLogger: SyncLogger, @unchecked Sendable {
     public func log(_ level: LogLevel, _ message: String) {
         guard level >= minimumLevel else { return }
         let entry = LogEntry(level: level, message: message)
+        let line = "\(ISO8601.string(entry.time)) \(level.label) \(message)"
         lock.lock()
         buffer.append(entry)
         if buffer.count > capacity { buffer.removeFirst(buffer.count - capacity) }
         let handler = onEntry
-        lock.unlock()
-        let line = "\(ISO8601.string(entry.time)) \(level.label) \(message)"
-        if printToStderr { FileHandle.standardError.write((line + "\n").data(using: .utf8)!) }
+        // Under the lock: two lines written at the same moment would otherwise both start at the
+        // end of the file as they found it, and one would overwrite the other.
         if let url = fileURL { appendLine(line, to: url) }
+        lock.unlock()
+        if printToStderr { FileHandle.standardError.write((line + "\n").data(using: .utf8)!) }
         handler?(entry)
     }
 

@@ -18,6 +18,8 @@ import CalendarSyncCore
 /// The report ends with the line "DONE". It holds no event titles or notes. `--dry-run` previews the
 /// saved setup like the Preview button does. `--exchange-check` says whether macOS reaches Exchange,
 /// the way the app looks before a sync; it changes nothing and never asks for calendar access.
+/// With access it goes by what Apple Calendar notes about the account, and it adds what the system
+/// log says where that can be read.
 /// `--marks` lists what Apple Calendar notes about the standing of the synced calendars and their
 /// events with their servers, which is read-only as well. `--snapshot` draws one Settings tab (calendars, privacy,
 /// privacy-linked, sync or advanced) or the menu into a picture, which checks the layout on a Mac
@@ -33,58 +35,75 @@ enum Diagnostics {
 
     private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--marks", "--snapshot", "--snapshot-demo"]
 
-    /// What the Exchange service of macOS noted lately and what the app makes of it; see
-    /// `ExchangeReach`. With calendar access, macOS is first asked to contact its servers, as before
-    /// a sync. Without it the notes of the last minutes are read as they are.
+    /// Whether macOS reaches Exchange, the way the app looks before a sync: by what Apple Calendar
+    /// notes about the account; see `ExchangeWatch`. That needs calendar access, which this check
+    /// does not ask for. After it comes what the system log says, where it can be read, which takes
+    /// an administrator.
     private static func exchangeCheck(coordinator: SyncCoordinator, write: (String) -> Void) async {
         write("check switched on: \(coordinator.config.checkExchange)")
-        var entries: [ExchangeLogEntry] = []
-        let reach: ExchangeReach
         if EventKitStore.access == .granted {
             let all = (try? await coordinator.eventStore.exchangeCalendarIds()) ?? []
-            write("calendars in an Exchange account: \(all.count), of them in the sync: \(await coordinator.watchedCalendarIds().count)")
-            let look = await coordinator.exchangeCheck.look()
-            write("asked macOS to refresh: yes")
-            entries = look.entries
-            reach = look.reach
-        } else {
-            write("asked macOS to refresh: no (that needs calendar access, which this check does not ask for)")
-            do {
-                entries = try await ExchangeLogReader.entries(since: Date().addingTimeInterval(-900))
-                reach = ExchangeLog.reach(from: entries, since: Date().addingTimeInterval(-600))
-            } catch {
-                reach = .unknown((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            let watched = await coordinator.watchedCalendarIds()
+            write("calendars in an Exchange account: \(all.count), of them in the sync: \(watched.count)")
+            if watched.isEmpty {
+                write("verdict: nothing to look at, so a sync would go ahead")
+            } else {
+                for line in accountLines(await coordinator.exchangeWatch.accounts(watched), label: "before asking") { write(line) }
+                let look = await coordinator.exchangeWatch.look(calendars: watched)
+                write("asked macOS to refresh at \(ISO8601.string(look.asked))")
+                for line in accountLines(look.accounts, label: "after asking") { write(line) }
+                for line in verdictLines(look.reach) { write(line) }
             }
+            write("copies not confirmed as arrived: \(coordinator.unconfirmedCopies), other writes not confirmed: \(coordinator.unconfirmedWrites), copies to make again: \(coordinator.copiesToRemake)")
+        } else {
+            write("calendar access: not granted, and this check does not ask for it. Without it the accounts cannot be read.")
         }
-        for line in exchangeLines(reach: reach, entries: entries) { write(line) }
+        // The system log, for comparison. The app does not go by it.
+        do {
+            let entries = try await ExchangeLogReader.entries(since: Date().addingTimeInterval(-900))
+            write("system log: \(entries.count) notes of the Exchange service in the last 15 minutes")
+            for line in logLines(reach: ExchangeLog.reach(from: entries, since: Date().addingTimeInterval(-600)), entries: entries) { write(line) }
+        } catch {
+            write("system log: not read, \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+        }
     }
 
-    /// The verdict and the last notes behind it. An account goes by a number, not by its id.
-    static func exchangeLines(reach: ExchangeReach, entries: [ExchangeLogEntry]) -> [String] {
+    /// One line for each account. An account goes by a number, not by its name.
+    static func accountLines(_ accounts: [AccountStanding], label: String) -> [String] {
+        if accounts.isEmpty { return ["\(label): Apple Calendar names no account"] }
+        return accounts.enumerated().map { index, account in
+            guard account.offered else { return "\(label): account \(index + 1): this macOS does not show its rounds" }
+            let start = account.lastStart.map(ISO8601.string) ?? "never"
+            let end = account.lastEnd.map(ISO8601.string) ?? "never"
+            return "\(label): account \(index + 1): last set out \(start), last came back \(end), error \(account.error)\(account.isSyncing ? ", under way" : "")"
+        }
+    }
+
+    static func verdictLines(_ reach: ExchangeReach) -> [String] {
         var lines: [String] = []
         switch reach {
         case .reached(let at): lines.append("verdict: macOS reached Exchange, last at \(ISO8601.string(at))")
-        case .failed(let at): lines.append("verdict: macOS could not reach Exchange, last failure at \(ISO8601.string(at))")
+        case .failed(let at): lines.append("verdict: macOS could not reach Exchange, last at \(ISO8601.string(at))")
         case .unknown(let why): lines.append("verdict: could not tell, \(why)")
         }
         lines.append("a sync would \(reach.isReached ? "go ahead" : "wait")")
+        return lines
+    }
+
+    /// What the system log makes of it, and the last notes behind that. An account goes by a number.
+    static func logLines(reach: ExchangeReach, entries: [ExchangeLogEntry]) -> [String] {
+        var lines: [String] = []
+        switch reach {
+        case .reached(let at): lines.append("  going by the log: reached, last at \(ISO8601.string(at))")
+        case .failed(let at): lines.append("  going by the log: not reached, last failure at \(ISO8601.string(at))")
+        case .unknown(let why): lines.append("  going by the log: could not tell, \(why)")
+        }
         var numbers: [String: Int] = [:]
         for account in entries.compactMap(\.account) where numbers[account] == nil { numbers[account] = numbers.count + 1 }
-        lines.append("notes read: \(entries.count), accounts named: \(numbers.count)")
         for entry in entries.suffix(12) {
             lines.append("  \(ISO8601.string(entry.time)) \(entry.outcome.rawValue)\(entry.account.flatMap { numbers[$0] }.map { " account \($0)" } ?? "")")
         }
         return lines
-    }
-
-    /// The lines of the app's log about the standing of new copies with Exchange, and no others. A
-    /// line counts only if its message begins that way, after the time and the level, so that a
-    /// line which merely quotes these words, in a title for instance, is left out.
-    static func markLines(in log: String) -> [String] {
-        log.split(whereSeparator: \.isNewline).filter { line in
-            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
-            return parts.count == 3 && parts[2].hasPrefix("Exchange mark ")
-        }.map(String.init)
     }
 
     /// A coordinator over made-up calendars, with settings and state in a temporary folder.
@@ -230,7 +249,7 @@ enum Diagnostics {
                 await snapshot(tab: rest[0], coordinator: mode == "--snapshot" ? coordinator : demoCoordinator(), to: rest[1], write: write)
                 return
             }
-            // Reads the system log, and must not bring up the access prompt either.
+            // Looks at the accounts, and must not bring up the access prompt either.
             if mode == "--exchange-check" {
                 await exchangeCheck(coordinator: coordinator, write: write)
                 return
@@ -274,13 +293,6 @@ enum Diagnostics {
                 } catch {
                     write("marks failed: \(error.localizedDescription)")
                 }
-                // What the app itself logged about the copies it wrote into an Exchange calendar.
-                // Only these lines are taken from the log, and they hold no titles.
-                let logged = markLines(in: (try? String(contentsOf: coordinator.paths.logURL, encoding: .utf8)) ?? "")
-                write("")
-                write("log level: \(config.logLevel.label)")
-                write("lines logged about new copies in an Exchange calendar: \(logged.count)")
-                for line in logged.suffix(200) { write("  \(line)") }
             case "--live-test":
                 guard rest.count >= 2 else { write("usage: --live-test <calendarId> <report>"); return }
                 await EventKitDiagnostics.liveTest(store: coordinator.eventStore, calendarId: rest[0]) { write($0) }

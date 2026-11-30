@@ -196,8 +196,10 @@ final class Harness {
     }()
     /// Copies the main pair's last dry run would have put into `a`; see `SyncEngine.plannedCopies`.
     var planned: [SyncEvent] = []
-    /// Sides whose calendar belongs to an account the app watches; see `ExchangeReach`.
+    /// Sides whose calendar belongs to an account the app watches; see `ExchangeWatch`.
     var watched: Set<Side> = []
+    /// What lets new copies into such a calendar; see `CreateGate`.
+    var gates: [Side: CreateGate] = [:]
     var options = SyncOptions()
     let logger = NullLogger()
     var now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00Z
@@ -220,7 +222,7 @@ final class Harness {
         SyncEngine(providerA: a, providerB: b, options: options, state: state,
                    persist: { [unowned self] s in self.persistCount += 1; self.state = s },
                    logger: logger, now: now, timeZone: tz,
-                   foreignIds: [.a: workCopies(familyState)], watchedSides: watched)
+                   foreignIds: [.a: workCopies(familyState)], watchedSides: watched, createGates: gates)
     }
 
     private func familyEngine() -> SyncEngine {
@@ -228,7 +230,7 @@ final class Harness {
                    options: options.forLinkedCalendar(toWork: familyToWork, fromWork: familyFromWork), state: familyState,
                    persist: { [unowned self] s in self.familyState = s },
                    logger: logger, now: now, timeZone: tz, namespace: Harness.familyNamespace,
-                   foreignIds: [.a: workCopies(state)], extraForeign: [.a: planned], watchedSides: watched)
+                   foreignIds: [.a: workCopies(state)], extraForeign: [.a: planned], watchedSides: watched, createGates: gates)
     }
 
     /// Carries out the user's decisions on waiting deletions of the main pair.
