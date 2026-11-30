@@ -36,6 +36,8 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private var exchangeWaitingSince: Date?
     /// How many of the coordinator's doubtful writes have their notice.
     private var doubtfulWritesShown = 0
+    /// The notices showing for copies Exchange has not confirmed, by notification id.
+    private var copyNoticesShown = Set<String>()
 
     private nonisolated static let deleteAction = "delete"
     private nonisolated static let keepAction = "keep"
@@ -47,6 +49,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
     /// after the Mac wakes up there is often no network yet, and the next sync goes through.
     private nonisolated static let exchangePatience: TimeInterval = 300
     private nonisolated static let doubtfulPrefix = "doubtful/"
+    private nonisolated static let copyPrefix = "copycheck/"
     /// How long an answer waits for a running sync, in seconds.
     private nonisolated static let patience = 180
 
@@ -87,11 +90,18 @@ final class DeletionNotifier: NSObject, ObservableObject {
             .store(in: &subscriptions)
         coordinator.$exchangeStatus.map { _ in () }
             .merge(with: coordinator.$doubtfulWrites.map { _ in () })
+            .merge(with: coordinator.$copyChecks.map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.syncExchangeNotice()
-                    self?.showDoubtfulWrites()
+                    guard let self else { return }
+                    self.syncExchangeNotice()
+                    self.showDoubtfulWrites()
+                    self.syncCopyNotices()
+                    // A question about a copy is worth asking macOS for the permission, once.
+                    if self.isReady, self.permission != .allowed, !coordinator.copyChecks.isEmpty {
+                        Task { await self.refreshPermission() }
+                    }
                 }
             }
             .store(in: &subscriptions)
@@ -124,10 +134,13 @@ final class DeletionNotifier: NSObject, ObservableObject {
             }
             permission = now
         }
-        if now == .notAsked, coordinator.config.notifyDeletions { askOnce() }
+        // A copy Exchange has not confirmed is something the user has to learn about, also with
+        // the notices for deleted events switched off.
+        if now == .notAsked, coordinator.config.notifyDeletions || !coordinator.copyChecks.isEmpty { askOnce() }
         sync()
         syncExchangeNotice()
         showDoubtfulWrites()
+        syncCopyNotices()
     }
 
     /// Brings up the system's question whether this app may show notifications. The reply can come
@@ -153,9 +166,13 @@ final class DeletionNotifier: NSObject, ObservableObject {
             center.getDeliveredNotifications { c.resume(returning: $0.map(\.request.identifier)) }
         }
         let open = coordinator.config.notifyDeletions ? Set(coordinator.deletionChecks.map(\.id)) : []
+        // The notice of a copy question that is still open stays as it is, and is not shown anew.
+        // Taking it away and showing it again at once could lose the new one.
+        let openCopies = Set(coordinator.copyChecks.map { Self.copyPrefix + $0.id })
+        copyNoticesShown = Set(delivered).intersection(openCopies)
         // A note that a change may not have reached Exchange stays until the user closes it. The
         // one about waiting for Exchange is shown anew once this run has looked.
-        let stale = delivered.filter { !open.contains($0) && !$0.hasPrefix(Self.doubtfulPrefix) }
+        let stale = delivered.filter { !open.contains($0) && !$0.hasPrefix(Self.doubtfulPrefix) && !openCopies.contains($0) }
         if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
     }
 
@@ -260,6 +277,35 @@ final class DeletionNotifier: NSObject, ObservableObject {
         doubtfulWritesShown = all.count
     }
 
+    /// A copy Exchange has not confirmed gets a notice of its own, which goes when its question
+    /// ends. The answer is given in the Sync tab, because it takes a look at Outlook first. Like
+    /// the notice about waiting for Exchange it is shown whenever macOS allows notifications.
+    private func syncCopyNotices() {
+        guard let center, let coordinator, isReady else { return }
+        let open = permission == .allowed ? coordinator.copyChecks : []
+        let gone = copyNoticesShown.subtracting(open.map { Self.copyPrefix + $0.id })
+        if !gone.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: Array(gone))
+            copyNoticesShown.subtract(gone)
+        }
+        let new = open.filter { !copyNoticesShown.contains(Self.copyPrefix + $0.id) }
+        for (offset, check) in new.enumerated() {
+            let content = UNMutableNotificationContent()
+            content.title = "Exchange has not confirmed a copy"
+            content.subtitle = "\(check.shownTitle), \(check.when())"
+            content.body = "It may be there all the same. Look at that day in Outlook, then answer under Settings, Sync."
+            content.threadIdentifier = Self.exchangeNotice
+            if offset == 0 { content.sound = .default }
+            let id = Self.copyPrefix + check.id
+            copyNoticesShown.insert(id)
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
+                guard error != nil else { return }
+                // Tried again when the questions next change. The question stands in the Sync tab meanwhile.
+                Task { @MainActor in self?.copyNoticesShown.remove(id) }
+            }
+        }
+    }
+
     // MARK: - Answers
 
     private func received(action: String, id: String, stamp: String?) async {
@@ -354,7 +400,7 @@ extension DeletionNotifier: UNUserNotificationCenterDelegate {
         Task { @MainActor in
             // A click on the note that an answer failed opens the tab; it is not a question itself.
             // The same goes for the notes about the Exchange account.
-            if id.hasPrefix(Self.failurePrefix) || id == Self.exchangeNotice || id.hasPrefix(Self.doubtfulPrefix) {
+            if id.hasPrefix(Self.failurePrefix) || id == Self.exchangeNotice || id.hasPrefix(Self.doubtfulPrefix) || id.hasPrefix(Self.copyPrefix) {
                 if action == UNNotificationDefaultActionIdentifier { await self.showSyncTab() }
             } else {
                 await self.received(action: action, id: id, stamp: stamp)

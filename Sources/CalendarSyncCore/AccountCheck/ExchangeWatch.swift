@@ -31,9 +31,11 @@ public struct AccountStanding: Equatable, Sendable {
 
 /// How one event stands with the server of its calendar.
 public enum CopyStanding: String, Equatable, Sendable {
-    /// It carries the server's own id, which an event gets when the server has taken it.
+    /// It carries the server's own id. Only an event the server has taken can have one.
     case onServer
-    /// It is in the calendar on this Mac and has no id from the server.
+    /// It is in the calendar on this Mac and shows no id from the server. That does not say it is
+    /// missing there: Apple Calendar notes the id some time after the server took the event, and
+    /// for some events it was not noted hours later.
     case notYet
     /// No event goes by that id.
     case missing
@@ -48,7 +50,14 @@ public enum CopyStanding: String, Equatable, Sendable {
 /// While macOS has lost the sign-in of an Exchange account, a copy written there stays on this Mac,
 /// and macOS does not send it after the sign-in is back. The public interface of Apple Calendar
 /// shows no sign of that. Its own notes do: an account records when it last came back from its
-/// server and with what error, and an event carries the server's id once the server has taken it.
+/// server and with what error, and an event can carry the server's id.
+///
+/// What the id proves, as seen on 30 November 2026 with sixteen copies written in one second while
+/// the account worked: another Mac received all sixteen from the server within twenty seconds.
+/// On the Mac that wrote them five showed the id after fifteen seconds, ten more only when macOS
+/// was next asked to go to its server, and one not after four hours. So an id proves that the
+/// server has the event, and a missing id proves nothing. The app therefore never makes a copy
+/// again on its own finding. It asks the user; see `SyncState.copiesInDoubt`.
 ///
 /// The names of those notes are Apple's and can change with a macOS update. They were read on
 /// macOS 26.7 and 27.0. Where they are missing the app says so and does not guess.
@@ -69,7 +78,7 @@ public struct ExchangeWatch: Sendable {
 
     /// What was written, for judging whether it has arrived.
     public enum Kind: Sendable {
-        /// A copy the app created. It has arrived when it carries the server's id.
+        /// A copy the app created. It has arrived for sure when it carries the server's id.
         case newCopy
         /// A copy the app changed. It carried the server's id before, so only the account's rounds
         /// can speak for the change.
@@ -98,9 +107,9 @@ public struct ExchangeWatch: Sendable {
     public var step: TimeInterval = 1
     /// How long a new copy may take to reach the server before the app stops making more.
     public var copyPatience: TimeInterval = 45
-    /// A new copy that still has no id from the server this long after the app first saw it waiting
-    /// with the account at work is made again. A look that finds the account out of reach starts
-    /// that time over; see `SyncState.waitingSince`.
+    /// The app asks the user about a new copy that still shows no id from the server this long
+    /// after the app first saw it waiting with the account at work. A look that finds the account
+    /// out of reach starts that time over; see `SyncState.waitingSince`.
     public var doubtAfter: TimeInterval = 600
 
     /// A round that came back this much before the asking still counts as an answer to it. The
@@ -195,7 +204,8 @@ public struct ExchangeWatch: Sendable {
         /// failed before one came.
         func byRounds() -> ExchangeDelivery { roundSince ? .sent : failing ? .doubtful : .open }
         /// For a copy without the server's id. While the account does not work, nothing can be
-        /// told. Once it works, the copy gets `doubtAfter` to arrive.
+        /// told. Once it works, the copy gets `doubtAfter` to show the id. After that the app
+        /// cannot tell, and the user is asked.
         func waiting() -> ExchangeDelivery {
             guard reached, let waitingSince else { return .open }
             return now.timeIntervalSince(waitingSince) >= doubtAfter ? .doubtful : .open
@@ -243,10 +253,13 @@ public struct ExchangeWatch: Sendable {
 /// drop out a second later. An event's own id from the server cannot be wrong. So the first new copy
 /// of a sync goes ahead, and the next one waits until that first one, or any copy still waiting from
 /// before, carries the server's id. If none does, one more may go, and then no more: however the
-/// account fails, at most `limit` copies are left on this Mac only.
+/// account fails, at most `limit` copies are left on this Mac only. Copies the user is asked about
+/// count as well, so with `limit` questions open no new copy is made until one is answered. They
+/// never open the gate, whatever they show.
 public final class CreateGate: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: [String]
+    private let asked: [String]
     private var isOpen = false
     private var isShut = false
     private let limit: Int
@@ -254,10 +267,15 @@ public final class CreateGate: @unchecked Sendable {
 
     /// - Parameters:
     ///   - waiting: new copies from earlier syncs that are not known to have reached the server.
-    ///   - limit: how many copies may wait at once before one of them has been seen on the server.
+    ///   - asked: copies the user is asked about. They count towards the limit, and that is all.
+    ///     The gate does not wait for them, and the server's id on one of them does not open it:
+    ///     a copy whose change is in doubt carried the id all along, so its id says nothing about
+    ///     whether the account sends now.
+    ///   - limit: how many copies may be without the server's confirmation at once.
     ///   - confirm: waits a while for one of the given events to reach the server, and says whether one did.
-    public init(waiting: [String] = [], limit: Int = 2, confirm: @escaping @Sendable ([String]) async -> Bool) {
+    public init(waiting: [String] = [], asked: [String] = [], limit: Int = 2, confirm: @escaping @Sendable ([String]) async -> Bool) {
         self.waiting = waiting
+        self.asked = asked.filter { !waiting.contains($0) }
         self.limit = limit
         self.confirm = confirm
     }
@@ -267,7 +285,13 @@ public final class CreateGate: @unchecked Sendable {
         let (decided, ids): (Bool?, [String]) = lock.withLock {
             if isOpen { return (true, []) }
             if isShut { return (false, []) }
-            if waiting.isEmpty { return (true, []) }
+            if waiting.isEmpty {
+                // Nothing recent to wait for. Open questions alone decide, at once.
+                if asked.count >= limit { isShut = true }
+                return (!isShut, [])
+            }
+            // Only what was written lately is waited for. See `asked` above for why the others
+            // are not: an id that was there before this sync would open the gate for nothing.
             return (nil, waiting)
         }
         if let decided { return decided }
@@ -277,7 +301,7 @@ public final class CreateGate: @unchecked Sendable {
                 isOpen = true
                 return true
             }
-            if waiting.count < limit { return true }
+            if waiting.count + asked.count < limit { return true }
             isShut = true
             return false
         }

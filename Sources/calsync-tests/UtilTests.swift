@@ -11,7 +11,33 @@ enum UtilTests {
         TestCase(name: "util: sync window is day aligned", body: syncWindow),
         TestCase(name: "util: a report line can be shown without its event title", body: reportWithoutTitles),
         TestCase(name: "util: a direction's settings in one line, without the user's own texts", body: settingsLine),
+        TestCase(name: "access: the app asks macOS for the calendars by itself only while it has not been asked", body: accessQuestion),
     ]
+
+    /// When the app puts the question for calendar access by itself, as it does at its start.
+    @MainActor
+    static func accessQuestion() async throws {
+        expect(SyncCoordinator.asksForCalendarAccess(usesAppleCalendar: true, access: .notDetermined))
+        // Allowed already, or refused: macOS would not ask again.
+        expect(!SyncCoordinator.asksForCalendarAccess(usesAppleCalendar: true, access: .granted))
+        expect(!SyncCoordinator.asksForCalendarAccess(usesAppleCalendar: true, access: .denied))
+        // Calendars that are reached directly need no access to Apple Calendar.
+        expect(!SyncCoordinator.asksForCalendarAccess(usesAppleCalendar: false, access: .notDetermined))
+
+        // Made-up calendars never raise the question, whatever this Mac has allowed: a layout check
+        // and a test must leave the screen alone.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("calendarsync-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let coordinator = SyncCoordinator(paths: AppPaths(supportDirectory: folder), tokenStorage: InMemoryTokenStorage())
+        coordinator.logger.printToStderr = false
+        coordinator.logger.fileURL = nil
+        coordinator.enterDemoMode(calendars: [], counts: [:], report: nil)
+        let allowed = await coordinator.askForCalendarAccessIfNeeded()
+        expect(allowed)
+        let stillAllowed = await coordinator.requestAppleCalendarAccess()
+        expect(stillAllowed)
+        expect(!coordinator.logger.entries.contains { $0.message.contains("Asking macOS") })
+    }
 
     static func reportWithoutTitles() async throws {
         let create = "Create copy of \"Team meeting\" @ 2026-11-12T09:00:00Z [0A1B2C3D-4E5F-6071-8293-…] on Google (Base) (from Work calendar (Calendar))"

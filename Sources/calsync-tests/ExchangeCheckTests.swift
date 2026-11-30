@@ -12,9 +12,9 @@ enum ExchangeCheckTests {
         TestCase(name: "exchange: a look waits for the note that follows its asking", body: looking),
         TestCase(name: "exchange: a look says so when the log shows nothing or cannot be read", body: lookingBlind),
         TestCase(name: "exchange: the words for a sync that waits", body: gateWords),
-        TestCase(name: "exchange: unconfirmed writes are settled by what Apple Calendar shows and survive a save", body: settling),
+        TestCase(name: "exchange: unconfirmed writes are settled by what Apple Calendar shows; a copy without the server's id becomes a question", body: settling),
         TestCase(name: "exchange: writes into a watched calendar are recorded until confirmed", body: recording),
-        TestCase(name: "exchange: a copy that may not have been sent is made again", body: remaking),
+        TestCase(name: "exchange: a copy the user did not find in Outlook is made again", body: remaking),
         TestCase(name: "exchange: making a copy again waits for an edit to be carried over", body: remakeAfterEdit),
         TestCase(name: "exchange: a copy to make again that is gone raises no question", body: remakeMissing),
         TestCase(name: "exchange: a failure while making a copy again leaves no question behind", body: remakeFailure),
@@ -435,7 +435,7 @@ enum ExchangeCheckTests {
         }
         let first = look(&state, at: 20)
         expectEqual(first.confirmed, 3, "the copy with the id, the changed copy and the write before the round")
-        expectEqual(first.toRemake, 0)
+        expectEqual(first.inDoubt, 0)
         expect(first.doubtfulWrites.isEmpty)
         expect(first.noted && first.changedSomething)
         expectEqual(Set(state.unconfirmedCopies.keys), ["b:o2"])
@@ -443,41 +443,240 @@ enum ExchangeCheckTests {
         expectEqual(state.waitingSince, ["b:o2": at(20)], "its clock starts with the first look that found the account at work")
         expectEqual(state.unconfirmedWrites.map(\.action), ["W2"], "no round since that write")
         // The copy that is gone has nothing left to confirm. Its record is dropped without counting
-        // it as arrived, and it is not marked to be made again: the next sync asks about it.
-        expect(state.unconfirmedCopies["b:o3"] == nil && !state.copiesToRemake.contains("b:o3"))
+        // it as arrived, and the app does not ask whether it arrived: the next sync asks about the
+        // deletion.
+        expect(state.unconfirmedCopies["b:o3"] == nil && state.copiesInDoubt["b:o3"] == nil)
+        expect(state.remakesApproved.isEmpty)
 
         // Nine minutes later nothing has changed: still waiting, and nothing is counted twice.
         let second = look(&state, at: 560)
         expect(!second.changedSomething)
         expectEqual(state.waitingSince["b:o2"], at(20), "the clock is not started again")
 
-        // Ten minutes after it was first seen waiting, with the account at work: made again.
+        // Ten minutes after it was first seen waiting, with the account at work, it still shows no
+        // id. That does not say it is missing at the server, so it is put to the user and nothing
+        // is marked to be made again.
         var due = state
         let given = look(&due, at: 620)
-        expectEqual(given.toRemake, 1)
-        expectEqual(due.copiesToRemake, ["b:o2"])
+        expectEqual(given.inDoubt, 1)
+        expectEqual(due.copiesInDoubt, ["b:o2": .noId])
+        expect(due.remakesApproved.isEmpty, "only the user's answer makes a copy again")
         expect(due.unconfirmedCopies.isEmpty && due.unconfirmedCreates.isEmpty && due.waitingSince.isEmpty)
+        expectEqual(due.copyIdsInDoubt(on: .a), ["c2"])
+        expect(due.copyIdsInDoubt(on: .b).isEmpty && due.copyIdsToRemake(on: .a).isEmpty)
+        expect(due.hasWritesToSettle)
+        // Later looks leave the question as it is, however long it stays open.
+        expectEqual(look(&due, at: 5_000).inDoubt, 0)
+        expectEqual(due.copiesInDoubt, ["b:o2": .noId])
+        expect(due.remakesApproved.isEmpty)
+
+        // The user's two answers. "It is there": the question is over and nothing is made again.
+        var there = due
+        expect(there.answerCopyInDoubt("b:o2", .isThere))
+        expect(there.copiesInDoubt.isEmpty && there.remakesApproved.isEmpty && there.unconfirmedCopies["b:o2"] == nil)
+        expect(!there.answerCopyInDoubt("b:o2", .makeAgain), "an answer to a question that is over changes nothing")
+        expect(there.remakesApproved.isEmpty)
+        // "It is missing": the next sync makes it again.
+        var missing = due
+        expect(missing.answerCopyInDoubt("b:o2", .makeAgain))
+        expect(missing.copiesInDoubt.isEmpty)
+        expectEqual(missing.remakesApproved, ["b:o2": .noId])
+        expectEqual(missing.copyIdsToRemake(on: .a), ["c2"])
+        expect(!missing.answerCopyInDoubt("b:o1", .makeAgain), "no answer for a copy that was never in doubt")
+        expectEqual(missing.remakesApproved, ["b:o2": .noId])
+
+        // The id shows up after all, hours later. Then the copy has arrived: the question ends by
+        // itself, and so does an answer to make it again.
+        let arrived: [String: CopyStanding] = ["c2": .onServer]
+        var late = due
+        let ended = late.settleUnconfirmed(standing: { arrived[$0.copyId] }, accounts: round, reached: true, now: at(20_000), doubtAfter: 600)
+        expectEqual(ended.confirmed, 1)
+        expect(late.copiesInDoubt.isEmpty && late.remakesApproved.isEmpty)
+        // A question or an answer alone is reason enough for the next look to read the copies.
+        var only = SyncState()
+        expect(!only.hasWritesToSettle)
+        only.copiesInDoubt = ["b:o2": .noId]
+        expect(only.hasWritesToSettle)
+        only.copiesInDoubt = [:]
+        only.remakesApproved = ["b:o2": .noId]
+        expect(only.hasWritesToSettle)
+        var lateAnswer = missing
+        let called = lateAnswer.settleUnconfirmed(standing: { arrived[$0.copyId] }, accounts: round, reached: true, now: at(20_000), doubtAfter: 600)
+        expectEqual(called.confirmed, 1)
+        expect(lateAnswer.remakesApproved.isEmpty, "a copy that carries the server's id is not made again")
+        // A copy in doubt that is gone from the calendar leaves nothing to ask. One the user told
+        // the app to make again stays marked: the next sync makes it.
+        let gone: [String: CopyStanding] = ["c2": .missing]
+        var deleted = due
+        expect(deleted.settleUnconfirmed(standing: { gone[$0.copyId] }, accounts: round, reached: true, now: at(20_000), doubtAfter: 600).noted)
+        expect(deleted.copiesInDoubt.isEmpty && deleted.remakesApproved.isEmpty)
+        var deletedAnswer = missing
+        _ = deletedAnswer.settleUnconfirmed(standing: { gone[$0.copyId] }, accounts: round, reached: true, now: at(20_000), doubtAfter: 600)
+        expectEqual(deletedAnswer.remakesApproved, ["b:o2": .noId])
+        // A look that could not read the copies changes nothing.
+        var blind = due
+        expect(!blind.settleUnconfirmed(standing: { _ in nil }, accounts: round, reached: true, now: at(20_000), doubtAfter: 600).changedSomething)
+        expectEqual(blind.copiesInDoubt, ["b:o2": .noId])
 
         // A look that finds the account out of reach clears the clock instead. However long the
         // account stays out, nothing is given up meanwhile.
         let down = look(&state, at: 300, reached: false)
-        expect(down.noted && down.toRemake == 0)
+        expect(down.noted && down.inDoubt == 0)
         expectEqual(state.waitingSince["b:o2"], nil)
         expect(!look(&state, at: 90_000, reached: false).changedSomething)
         expectEqual(Set(state.unconfirmedCopies.keys), ["b:o2"])
         // Back at work, the copy gets its ten minutes from then on.
         expect(look(&state, at: 90_100).noted)
         expectEqual(state.waitingSince["b:o2"], at(90_100))
-        expectEqual(look(&state, at: 90_650).toRemake, 0)
+        expectEqual(look(&state, at: 90_650).inDoubt, 0)
         let fourth = look(&state, at: 90_700)
-        expectEqual(fourth.toRemake, 1)
-        expectEqual(state.copiesToRemake, ["b:o2"])
+        expectEqual(fourth.inDoubt, 1)
+        expectEqual(state.copiesInDoubt, ["b:o2": .noId])
         expect(state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty && state.waitingSince.isEmpty)
-        // A copy already marked that was written again and is in doubt again is not counted as new.
+        // A copy the user is asked about that was written again and is in doubt again is not
+        // counted as new. Its record is dropped all the same, and that has to reach the file.
         state.noteUnconfirmedCopy("b:o2", at: at(91_000), isNew: true)
         state.waitingSince["b:o2"] = at(91_000)
-        expectEqual(look(&state, at: 91_700).toRemake, 0)
-        expectEqual(state.copiesToRemake, ["b:o2"])
+        let askedAgain = look(&state, at: 91_700)
+        expectEqual(askedAgain.inDoubt, 0)
+        expect(askedAgain.changedSomething, "the dropped record is saved")
+        expect(state.unconfirmedCopies.isEmpty)
+        expectEqual(state.copiesInDoubt, ["b:o2": .noId])
+        // Nor is one the user has answered already asked about a second time. The app changed
+        // that copy meanwhile and the change is not confirmed, so the id no longer calls the
+        // answer off.
+        var answered = state
+        expect(answered.answerCopyInDoubt("b:o2", .makeAgain))
+        answered.noteUnconfirmedCopy("b:o2", at: at(92_000), isNew: false)
+        answered.waitingSince["b:o2"] = at(92_000)
+        let secondTime = look(&answered, at: 92_700)
+        expectEqual(secondTime.inDoubt, 0)
+        expect(secondTime.changedSomething)
+        expect(answered.copiesInDoubt.isEmpty && answered.unconfirmedCopies.isEmpty)
+        expectEqual(answered.remakesApproved, ["b:o2": .change])
+        // An answer for a new copy that was written anew stays the kind it was.
+        var answeredNew = state
+        expect(answeredNew.answerCopyInDoubt("b:o2", .makeAgain))
+        answeredNew.noteUnconfirmedCopy("b:o2", at: at(92_000), isNew: true)
+        answeredNew.waitingSince["b:o2"] = at(92_000)
+        expectEqual(look(&answeredNew, at: 92_700).inDoubt, 0)
+        expectEqual(answeredNew.remakesApproved, ["b:o2": .noId])
+
+        // A copy that carries the server's id and was changed just as the account failed. The copy
+        // is there, but its change may not have left this Mac. The id says nothing about that, so
+        // this question does not end by itself: not with the id in view, and not when the account
+        // works again.
+        var changed = SyncState()
+        changed.mappings = [mapping("o5", copy: "c5")]
+        changed.noteUnconfirmedCopy("b:o5", at: at(100), isNew: false)
+        let present: [String: CopyStanding] = ["c5": .onServer]
+        let broken = [AccountStanding(lastStart: at(103), lastEnd: at(104), error: 7)]
+        let raised = changed.settleUnconfirmed(standing: { present[$0.copyId] }, accounts: broken, reached: false, now: at(106), doubtAfter: 600)
+        expectEqual(raised.inDoubt, 1)
+        expectEqual(raised.confirmed, 0)
+        expectEqual(changed.copiesInDoubt, ["b:o5": .change])
+        expect(changed.unconfirmedCopies.isEmpty && changed.remakesApproved.isEmpty)
+        let stillOut = changed.settleUnconfirmed(standing: { present[$0.copyId] }, accounts: broken, reached: false, now: at(700), doubtAfter: 600)
+        expect(!stillOut.changedSomething, "nothing is called arrived while the account is out")
+        let working = [AccountStanding(lastStart: at(900), lastEnd: at(901))]
+        let backAgain = changed.settleUnconfirmed(standing: { present[$0.copyId] }, accounts: working, reached: true, now: at(905), doubtAfter: 600)
+        expectEqual(backAgain.confirmed, 0, "a round after the sign-in is back does not send what was written before")
+        expectEqual(changed.copiesInDoubt, ["b:o5": .change])
+        // The user's word to make it again is not called off by the id either.
+        var redo = changed
+        expect(redo.answerCopyInDoubt("b:o5", .makeAgain))
+        expectEqual(redo.remakesApproved, ["b:o5": .change])
+        let kept = redo.settleUnconfirmed(standing: { present[$0.copyId] }, accounts: working, reached: true, now: at(2_000), doubtAfter: 600)
+        expect(!kept.changedSomething)
+        expectEqual(redo.remakesApproved, ["b:o5": .change])
+        // "It is there" ends it, as for any question.
+        expect(changed.answerCopyInDoubt("b:o5", .isThere))
+        expect(changed.copiesInDoubt.isEmpty && changed.remakesApproved.isEmpty)
+        // The same when a look could not read the copy at all and the account failed: no id is
+        // known, so the question is of the kind that stays.
+        var unread = SyncState()
+        unread.mappings = [mapping("o5", copy: "c5")]
+        unread.noteUnconfirmedCopy("b:o5", at: at(100), isNew: true)
+        expectEqual(unread.settleUnconfirmed(standing: { _ in nil }, accounts: broken, reached: false, now: at(106), doubtAfter: 600).inDoubt, 1)
+        expectEqual(unread.copiesInDoubt, ["b:o5": .change])
+        // A copy without the server's id that the app changed. After its time the question is about
+        // the change: an id that shows up later says that the server has the copy, not that it
+        // has the change. So this question does not end by itself either.
+        var changedNoId = SyncState()
+        changedNoId.mappings = [mapping("o8", copy: "c8")]
+        changedNoId.noteUnconfirmedCopy("b:o8", at: at(100), isNew: false)
+        let withoutId: [String: CopyStanding] = ["c8": .notYet]
+        let sound = [AccountStanding(lastStart: at(110), lastEnd: at(111))]
+        let seenWaiting = changedNoId.settleUnconfirmed(standing: { withoutId[$0.copyId] }, accounts: sound, reached: true, now: at(120), doubtAfter: 600)
+        expect(seenWaiting.noted && seenWaiting.inDoubt == 0)
+        let afterItsTime = changedNoId.settleUnconfirmed(standing: { withoutId[$0.copyId] }, accounts: sound, reached: true, now: at(800), doubtAfter: 600)
+        expectEqual(afterItsTime.inDoubt, 1)
+        expectEqual(changedNoId.copiesInDoubt, ["b:o8": .change])
+        let withId: [String: CopyStanding] = ["c8": .onServer]
+        let idShown = changedNoId.settleUnconfirmed(standing: { withId[$0.copyId] }, accounts: sound, reached: true, now: at(9_000), doubtAfter: 600)
+        expectEqual(idShown.confirmed, 0)
+        expectEqual(changedNoId.copiesInDoubt, ["b:o8": .change])
+        // A question for a missing id turns into the kind that stays once a change is in doubt too.
+        // With the copy unread it stays the one question it was.
+        var turned = SyncState()
+        turned.mappings = [mapping("o5", copy: "c5")]
+        turned.copiesInDoubt = ["b:o5": .noId]
+        turned.noteUnconfirmedCopy("b:o5", at: at(100), isNew: false)
+        var seen = turned
+        let turn = turned.settleUnconfirmed(standing: { _ in nil }, accounts: broken, reached: false, now: at(106), doubtAfter: 600)
+        expectEqual(turn.inDoubt, 0, "it is one question, not two")
+        expect(turn.noted)
+        expectEqual(turned.copiesInDoubt, ["b:o5": .change])
+        expectEqual(turn.confirmed, 0)
+        // With the id in view, the question for the missing id is over and the one about the
+        // change is raised in its place. Nothing is called arrived.
+        let swap = seen.settleUnconfirmed(standing: { present[$0.copyId] }, accounts: broken, reached: false, now: at(106), doubtAfter: 600)
+        expectEqual(swap.inDoubt, 1)
+        expectEqual(swap.confirmed, 0)
+        expectEqual(seen.copiesInDoubt, ["b:o5": .change])
+
+        // An answer to make a copy again can be taken back until a sync has done it. The question
+        // is open again, of the kind it was.
+        var back = SyncState()
+        back.mappings = [mapping("o5", copy: "c5"), mapping("o6", copy: "c6")]
+        back.copiesInDoubt = ["b:o5": .noId, "b:o6": .change]
+        expect(back.answerCopyInDoubt("b:o5", .makeAgain) && back.answerCopyInDoubt("b:o6", .makeAgain))
+        expect(back.withdrawRemake("b:o5") && back.withdrawRemake("b:o6"))
+        expectEqual(back.copiesInDoubt, ["b:o5": .noId, "b:o6": .change])
+        expect(back.remakesApproved.isEmpty)
+        expect(!back.withdrawRemake("b:o5"), "nothing to take back twice")
+
+        // Events that have left the synced days: their questions and answers end, the others stay.
+        var old2 = SyncState()
+        old2.mappings = [mapping("o5", copy: "c5"), mapping("o6", copy: "c6"), mapping("o7", copy: "c7")]
+        old2.mappings[0].originStart = at(-5 * 86400)
+        old2.mappings[1].originStart = at(-6 * 86400)
+        old2.copiesInDoubt = ["b:o5": .noId, "b:o7": .noId]
+        old2.remakesApproved = ["b:o6": .change]
+        expect(!old2.dropCopyDoubts(before: at(-10 * 86400)))
+        expect(old2.dropCopyDoubts(before: at(0)))
+        expectEqual(old2.copiesInDoubt, ["b:o7": .noId])
+        expect(old2.remakesApproved.isEmpty)
+        expect(!old2.dropCopyDoubts(before: at(0)))
+        var empty = SyncState()
+        expect(!empty.dropCopyDoubts(before: at(0)))
+        // An event that began before the synced days and still runs is still synced, so what is
+        // asked or answered about it stays. One that is over goes. A pair recorded by an earlier
+        // build knows the start only and goes by that, as above.
+        let utc = TimeZone(identifier: "UTC")!
+        var running = SyncState()
+        running.mappings = [mapping("o5", copy: "c5"), mapping("o6", copy: "c6"), mapping("o7", copy: "c7")]
+        for index in 0..<3 { running.mappings[index].originStart = at(-3 * 86400) }
+        running.mappings[0].originTime = .timed(start: at(-3 * 86400), end: at(2 * 86400), timeZone: nil)
+        running.mappings[1].originTime = .timed(start: at(-3 * 86400), end: at(-2 * 86400), timeZone: nil)
+        running.mappings[2].originTime = .allDay(start: CalendarDay(date: at(-3 * 86400), in: utc), endExclusive: CalendarDay(date: at(3 * 86400), in: utc))
+        running.copiesInDoubt = ["b:o5": .noId, "b:o6": .noId]
+        running.remakesApproved = ["b:o7": .change]
+        expect(running.dropCopyDoubts(before: at(0)))
+        expectEqual(running.copiesInDoubt, ["b:o5": .noId])
+        expectEqual(running.remakesApproved, ["b:o7": .change])
+        expect(!running.mappings[0].originEnded(before: at(0)) && running.mappings[0].originEnded(before: at(3 * 86400)))
+        expect(running.mappings[1].originEnded(before: at(0)))
 
         // A write that carries no sign of its own is in doubt when the account fails before a round.
         let failing = [AccountStanding(lastStart: at(60), lastEnd: at(61), error: 7)]
@@ -506,12 +705,31 @@ enum ExchangeCheckTests {
         expectEqual(reread.unconfirmedCopies, state.unconfirmedCopies)
         expectEqual(reread.unconfirmedCreates, state.unconfirmedCreates)
         expectEqual(reread.waitingSince, state.waitingSince)
-        expectEqual(reread.copiesToRemake, state.copiesToRemake)
+        expectEqual(reread.copiesInDoubt, state.copiesInDoubt)
+        expectEqual(reread.copiesInDoubt, ["b:o2": .noId])
+        var approved = state
+        approved.remakesApproved = ["b:o1": .change]
+        expectEqual(try JSONDecoder.sync.decode(SyncState.self, from: JSONEncoder.sync.encode(approved)).remakesApproved, ["b:o1": .change])
         expectEqual(reread.unconfirmedWrites, state.unconfirmedWrites)
         // A state saved before these records existed reads as having none.
         let old = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "mappings" : [], "version" : 1 }"#.utf8))
-        expect(old.unconfirmedCopies.isEmpty && old.copiesToRemake.isEmpty && old.unconfirmedWrites.isEmpty && old.unconfirmedCreates.isEmpty && old.waitingSince.isEmpty)
+        expect(old.unconfirmedCopies.isEmpty && old.copiesInDoubt.isEmpty && old.unconfirmedWrites.isEmpty && old.unconfirmedCreates.isEmpty && old.waitingSince.isEmpty)
+        expect(old.remakesApproved.isEmpty && !old.hasWritesToSettle)
         expectEqual(old.earliestUnconfirmedWrite, nil)
+        // The build before this one marked a copy to be made again by itself: one without the
+        // server's id, or one whose change was written as the account failed. What it marked is a
+        // question now and never a copy to make: making it again is only for the user to say.
+        // Which of the two it was is not recorded, so the question is of the kind that only an
+        // answer ends. The old mark is not written any more.
+        let marked = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "copiesToRemake" : ["b:o1", "b:o2"], "mappings" : [], "version" : 1 }"#.utf8))
+        expectEqual(marked.copiesInDoubt, ["b:o1": .change, "b:o2": .change])
+        expect(marked.remakesApproved.isEmpty)
+        let rewritten = String(decoding: try JSONEncoder.sync.encode(marked), as: UTF8.self)
+        expect(!rewritten.contains("copiesToRemake") && rewritten.contains("copiesInDoubt"), rewritten)
+        // Both together, as after an update in the middle of things. What the new records say stands.
+        let both = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "copiesInDoubt" : { "b:o3" : "noId" }, "copiesToRemake" : ["b:o1", "b:o3", "b:o4"], "mappings" : [], "remakesApproved" : { "b:o4" : "noId" }, "version" : 1 }"#.utf8))
+        expectEqual(both.copiesInDoubt, ["b:o1": .change, "b:o3": .noId])
+        expectEqual(both.remakesApproved, ["b:o4": .noId])
         // One saved by the build that went by the system log knows unconfirmed copies, but not which
         // of them were new. They count as changed ones: sent once they carry the id and a round followed.
         var earlier = try JSONDecoder.sync.decode(SyncState.self, from: Data(#"{ "mappings" : [], "unconfirmedCopies" : { "b:o1" : "2027-01-15T08:00:01Z" }, "version" : 1 }"#.utf8))
@@ -524,24 +742,27 @@ enum ExchangeCheckTests {
         state.remove(originSide: .b, originId: "o2")
         state.remove(originSide: .b, originId: "o3")
         state.dropRecordsOfForgottenPairs()
-        expect(state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty && state.waitingSince.isEmpty)
-        state.copiesToRemake = ["b:o4"]
-        expect(state.afterReset().copiesToRemake.isEmpty)
+        expect(state.copiesInDoubt.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty && state.waitingSince.isEmpty)
+        state.copiesInDoubt = ["b:o4": .noId]
+        state.remakesApproved = ["b:o4": .noId]
+        expect(state.afterReset().copiesInDoubt.isEmpty && state.afterReset().remakesApproved.isEmpty)
         // The same when old pairs are pruned.
         state.noteUnconfirmedCopy("b:o4", at: at(1), isNew: true)
         state.prune(before: at(2 * 86400))
-        expect(state.mappings.isEmpty && state.copiesToRemake.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty)
+        expect(state.mappings.isEmpty && state.copiesInDoubt.isEmpty && state.remakesApproved.isEmpty && state.unconfirmedCopies.isEmpty && state.unconfirmedCreates.isEmpty)
 
         // An original that got a new id takes all of its records along.
         var moved = SyncState()
         moved.noteUnconfirmedCopy("b:o1", at: at(1), isNew: true)
         moved.waitingSince["b:o1"] = at(2)
-        moved.copiesToRemake = ["b:o1"]
+        moved.copiesInDoubt = ["b:o1": .noId]
+        moved.remakesApproved = ["b:o1": .change]
         moved.moveRecords(from: "b:o1", to: "b:o9")
         expectEqual(moved.unconfirmedCopies, ["b:o9": at(1)])
         expectEqual(moved.unconfirmedCreates, ["b:o9"])
         expectEqual(moved.waitingSince, ["b:o9": at(2)])
-        expectEqual(moved.copiesToRemake, ["b:o9"])
+        expectEqual(moved.copiesInDoubt, ["b:o9": .noId])
+        expectEqual(moved.remakesApproved, ["b:o9": .change])
     }
 
     // MARK: - The engine
@@ -629,9 +850,9 @@ enum ExchangeCheckTests {
         await h.run()
         let earlier = h.a.copies.first!
         let key = Mapping.key(.b, dentist.id!)
-        // The log showed a failure around the write, so the copy was marked.
+        // The user did not find the copy in Outlook and told the app to make it again.
         h.state.unconfirmedCopies = [:]
-        h.state.copiesToRemake = [key]
+        h.state.remakesApproved = [key: .noId]
 
         // The preview says what a sync would do, and does nothing.
         h.options.dryRun = true
@@ -640,7 +861,7 @@ enum ExchangeCheckTests {
         expectEqual(preview.changes, 1)
         expect(preview.actions.contains { $0.hasPrefix("Make copy of \"Dentist\"") && $0.contains("again on Exchange") }, preview.actions.joined(separator: " | "))
         expect(h.a.event(earlier.id!) != nil)
-        expectEqual(h.state.copiesToRemake, [key])
+        expectEqual(h.state.remakesApproved, [key: .noId])
         h.options.dryRun = false
 
         h.a.calls = []
@@ -660,7 +881,7 @@ enum ExchangeCheckTests {
         expectEqual(h.a.calls.filter { !$0.hasPrefix("list") && !$0.hasPrefix("get") }, ["delete:\(earlier.id!)", "create:Dentist"], "first the old one, then the new one")
         // The pair goes on with the new copy, which waits for its own confirmation.
         expectEqual(h.state.mapping(originSide: .b, originId: dentist.id!)?.copyId, later.id)
-        expect(h.state.copiesToRemake.isEmpty)
+        expect(h.state.remakesApproved.isEmpty)
         expectEqual(Array(h.state.unconfirmedCopies.keys), [key])
         expectEqual(h.state.unconfirmedWrites.count, 1, "deleting the earlier copy is a write as well")
         // Nothing else was touched: the original, the work event and its copy at Google.
@@ -670,26 +891,39 @@ enum ExchangeCheckTests {
         expect(h.state.pendingDeletions.isEmpty, "no question about a deleted copy")
         expectEqual(await h.run().changes, 0, "and then it is at rest")
 
-        // While the calendar is not watched, as with the check switched off, a mark is left alone.
-        h.state.copiesToRemake = [key]
+        // The user's word is carried out also while the calendar is not watched, as with the check
+        // switched off. An answer that nothing acts on would stand there for good. Nothing is
+        // recorded as waiting then, as for any write into a calendar that is not watched.
+        h.state.unconfirmedCopies = [:]
+        h.state.unconfirmedWrites = []
+        h.state.remakesApproved = [key: .noId]
         h.watched = []
+        let unwatched = await h.run()
+        expectEqual(unwatched.remade, 1)
+        expect(h.state.remakesApproved.isEmpty)
+        expectEqual(h.a.copies.count, 1)
+        expect(h.a.copies.first?.id != later.id)
+        expect(h.state.unconfirmedCopies.isEmpty && h.state.unconfirmedWrites.isEmpty)
         expectEqual(await h.run().changes, 0)
-        expectEqual(h.state.copiesToRemake, [key])
-        expectEqual(h.a.copies.first?.id, later.id)
 
-        // A mark for a copy in the other calendar means nothing to this one.
+        // Each answer belongs to one copy: one for the copy at Google leaves the copy at work alone.
         h.watched = [.a]
-        h.state.copiesToRemake = [Mapping.key(.a, lecture.id!)]
-        expectEqual(await h.run().changes, 0)
+        let atWork = h.a.copies.first!.id
+        h.state.remakesApproved = [Mapping.key(.a, lecture.id!): .noId]
+        let other = await h.run()
+        expectEqual(other.remade, 1)
+        expectEqual(h.a.copies.first?.id, atWork)
+        expectEqual(h.b.copies.count, 1)
+        expect(h.state.remakesApproved.isEmpty)
 
         // When the original is gone, the pair goes the usual way, and the mark goes with it.
-        h.state.copiesToRemake = [key]
+        h.state.remakesApproved = [key: .noId]
         h.options.originDeletionPolicy = .deleteCopy
         h.b.remove(dentist.id!)
         let gone = await h.run()
         expectEqual(gone.deleted, 1)
         expectEqual(gone.remade, 0)
-        expect(h.a.copies.isEmpty && h.state.copiesToRemake.isEmpty)
+        expect(h.a.copies.isEmpty && h.state.remakesApproved.isEmpty)
     }
 
     private static func remakeAfterEdit() async throws {
@@ -699,7 +933,7 @@ enum ExchangeCheckTests {
         await h.run()
         let copy = h.a.copies.first!
         h.state.unconfirmedCopies = [:]
-        h.state.copiesToRemake = [Mapping.key(.b, dentist.id!)]
+        h.state.remakesApproved = [Mapping.key(.b, dentist.id!): .noId]
         // The user moved the copy at work in the meantime. Making it again from the original now
         // would lose that.
         h.a.edit(copy.id!) { $0.time = h.timed(dayOffset: 2, hour: 17) }
@@ -715,7 +949,7 @@ enum ExchangeCheckTests {
         expect(h.a.copies.first?.id != copy.id)
 
         // The same when it is the original that changed.
-        h.state.copiesToRemake = [Mapping.key(.b, dentist.id!)]
+        h.state.remakesApproved = [Mapping.key(.b, dentist.id!): .noId]
         let before = h.a.copies.first!
         h.b.edit(dentist.id!) { $0.title = "Dentist, check-up" }
         let third = await h.run()
@@ -734,9 +968,9 @@ enum ExchangeCheckTests {
         await h.run()
         let copy = h.a.copies.first!
         h.state.unconfirmedCopies = [:]
-        h.state.copiesToRemake = [Mapping.key(.b, dentist.id!)]
-        // Its first writing never left the Mac, and macOS dropped it. That is no deletion by the
-        // user, so there is nothing to ask and the original is never in question.
+        h.state.remakesApproved = [Mapping.key(.b, dentist.id!): .noId]
+        // The user told the app to make it again, and the earlier one is gone from the calendar
+        // since. That is no deletion to ask about, and the original is never in question.
         h.a.remove(copy.id!)
         let report = await h.run()
         expectEqual(report.remade, 1)
@@ -744,7 +978,7 @@ enum ExchangeCheckTests {
         expect(h.state.pendingDeletions.isEmpty)
         expectEqual(h.a.copies.count, 1)
         expect(h.b.event(dentist.id!) != nil)
-        expect(h.state.copiesToRemake.isEmpty)
+        expect(h.state.remakesApproved.isEmpty)
         expect(h.state.unconfirmedWrites.isEmpty, "there was no earlier copy to delete")
 
         // Without the mark, a copy that is gone is the user's deletion and gets its question.
@@ -764,7 +998,7 @@ enum ExchangeCheckTests {
         let copy = h.a.copies.first!
         let key = Mapping.key(.b, dentist.id!)
         h.state.unconfirmedCopies = [:]
-        h.state.copiesToRemake = [key]
+        h.state.remakesApproved = [key: .noId]
 
         // The earlier copy cannot be deleted: everything stays, and the next run tries again.
         h.a.failAfterListing = ProviderError.http(status: 503, message: "busy")
@@ -773,7 +1007,7 @@ enum ExchangeCheckTests {
         expectEqual(stuck.issues.count, 1)
         expect(stuck.issues.first?.message.hasPrefix("could not make the copy again") == true)
         expectEqual(h.a.copies.first?.id, copy.id)
-        expectEqual(h.state.copiesToRemake, [key])
+        expectEqual(h.state.remakesApproved, [key: .noId])
         expectEqual(h.state.mapping(originSide: .b, originId: dentist.id!)?.copyId, copy.id)
 
         // The earlier copy goes, but the new one cannot be written. The pair is forgotten then, so
@@ -784,7 +1018,7 @@ enum ExchangeCheckTests {
         expectEqual(half.issues.count, 1)
         expect(h.a.copies.isEmpty)
         expect(h.state.mapping(originSide: .b, originId: dentist.id!) == nil)
-        expect(h.state.copiesToRemake.isEmpty)
+        expect(h.state.remakesApproved.isEmpty)
         // The earlier copy was still in that run's listing. The original must not have been taken
         // for an event that is already there, which would leave it out of the sync for good.
         expect(h.state.ignoredOrigins.isEmpty, "\(h.state.ignoredOrigins)")

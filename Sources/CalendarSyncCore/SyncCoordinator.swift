@@ -59,10 +59,16 @@ public final class SyncCoordinator: ObservableObject {
     /// Whether macOS reaches Exchange, for the calendars of the sync that belong to an Exchange
     /// account. The app writes into those only while it does; see `ExchangeWatch`.
     @Published public private(set) var exchangeStatus: ExchangeStatus = .notWatched
-    /// Copies in such a calendar that are not known to have reached the server yet, and copies
-    /// that will be made again because they may not have, over all pairs.
+    /// Copies in such a calendar that are not known to have reached the server yet, over all pairs.
     @Published public private(set) var unconfirmedCopies = 0
-    @Published public private(set) var copiesToRemake = 0
+    /// Copies that still show no sign of the server after their time to arrive. The app cannot
+    /// tell whether they are there, so it asks the user and does nothing meanwhile; see
+    /// `SyncState.copiesInDoubt`. Earliest event first.
+    @Published public private(set) var copyChecks: [CopyCheck] = []
+    /// Copies the user did not find in Outlook and told the app to make again, over all pairs,
+    /// until a sync has done so. The answer can be taken back meanwhile; see `withdraw`.
+    @Published public private(set) var copyRemakes: [CopyCheck] = []
+    public var copiesToRemake: Int { copyRemakes.count }
     /// Changes to the user's own events, and deletions, that may not have left this Mac because
     /// macOS lost its line to Exchange at that moment. They cannot be made again, so each one is
     /// named, as the log words it. Collected while the app runs.
@@ -87,11 +93,12 @@ public final class SyncCoordinator: ObservableObject {
     /// Makes a calendar reached through Apple Calendar. A test puts simulated calendars in.
     public var appleProviderFactory: ((_ calendarId: String, _ side: Side, _ displayName: String) -> CalendarProvider)?
     /// After a sync that wrote into an Exchange calendar, the app waits this long before it looks
-    /// whether the writes have arrived. macOS sends a new event within seconds when it is asked to.
+    /// whether the writes have arrived. macOS sends a new event within seconds, and notes the
+    /// server's id on it when it next goes to its server.
     public var confirmationDelay: TimeInterval = 6
     /// While something still waits for its confirmation after that, the app looks again after each
-    /// of these times. Every look asks macOS to go to its server, which is also what gets a waiting
-    /// copy sent. Empty for no further looks.
+    /// of these times. Every look asks macOS to go to its server, which is also when it notes the
+    /// server's id on a copy that has arrived. Empty for no further looks.
     public var followUpDelays: [TimeInterval] = [20, 60, 180]
 
     private let tokenStorage: TokenStorage
@@ -103,6 +110,8 @@ public final class SyncCoordinator: ObservableObject {
     private var queuedRunIsAutomatic: Bool?
     /// See `enterDemoMode`.
     private var isDemo = false
+    /// The question for calendar access while it is on the screen; see `askForCalendarAccessIfNeeded`.
+    private var accessQuestion: Task<Bool, Never>?
 
     public init(paths: AppPaths = .default, tokenStorage: TokenStorage? = nil) {
         self.paths = paths
@@ -163,9 +172,40 @@ public final class SyncCoordinator: ObservableObject {
         if !isDemo { appleCalendarAccess = EventKitStore.access }
     }
 
+    /// Whether the app puts the question for calendar access by itself: only while macOS has not
+    /// been asked for this build. After a refusal macOS does not ask again, and the Accounts tab
+    /// points to its settings instead.
+    public nonisolated static func asksForCalendarAccess(usesAppleCalendar: Bool, access: AppleCalendarAccess) -> Bool {
+        usesAppleCalendar && access == .notDetermined
+    }
+
+    /// Puts the question for calendar access to macOS if this build has not been asked yet, and
+    /// returns whether access is granted. macOS ties its permission to the exact program, so that
+    /// is the case after every update, and nothing syncs until the answer is there. The app asks
+    /// at its start and when it is opened again, without waiting for a button: its window may
+    /// open on another tab, and its menu bar icon may be hidden. Two callers share one question.
+    @discardableResult
+    public func askForCalendarAccessIfNeeded() async -> Bool {
+        guard !isDemo else { return appleCalendarAccess == .granted }
+        if let asking = accessQuestion { return await asking.value }
+        appleCalendarAccess = EventKitStore.access
+        guard Self.asksForCalendarAccess(usesAppleCalendar: usesAppleCalendar, access: appleCalendarAccess) else {
+            return appleCalendarAccess == .granted
+        }
+        logger.info("Asking macOS for access to the calendars")
+        let asking = Task { @MainActor in await self.requestAppleCalendarAccess() }
+        accessQuestion = asking
+        let granted = await asking.value
+        accessQuestion = nil
+        logger.info(granted ? "macOS allows access to the calendars" : "macOS does not allow access to the calendars")
+        return granted
+    }
+
     /// Shows the system prompt the first time. Returns whether access is granted.
     @discardableResult
     public func requestAppleCalendarAccess() async -> Bool {
+        // Made-up calendars need no access, and a layout check or a test must never raise the question.
+        guard !isDemo else { return appleCalendarAccess == .granted }
         var granted = false
         do {
             granted = try await eventStore.requestAccess()
@@ -181,14 +221,26 @@ public final class SyncCoordinator: ObservableObject {
         var inUse: [String: Int] = [:]
         var pairs = main.mappings.count
         var checks: [DeletionCheck] = []
+        var doubts: [CopyCheck] = []
+        var remakes: [CopyCheck] = []
         var unconfirmed = 0
-        var toRemake = 0
         var otherWrites = 0
+        // A question about an event that has left the synced days is over; see `SyncState.dropCopyDoubts`.
+        let past = copyDoubtCutoff
         func collect(_ state: SyncState, pairId: String, otherCalendar: String) {
             unconfirmed += state.unconfirmedCopies.count
-            toRemake += state.copiesToRemake.count
             otherWrites += state.unconfirmedWrites.count
             let names: [Side: String] = [.a: "the work calendar", .b: otherCalendar]
+            let asked = state.copiesInDoubt.isEmpty && state.remakesApproved.isEmpty ? [] : state.mappings
+            for m in asked where !m.originEnded(before: past) {
+                guard let doubt = state.copiesInDoubt[m.originKey] ?? state.remakesApproved[m.originKey] else { continue }
+                // The copy's title follows the settings of its direction, so Outlook may show another one.
+                let mode = directionOptions(pairId: pairId, intoWork: m.copySide == .a).titleMode
+                let check = CopyCheck(pairId: pairId, key: m.originKey, doubt: doubt, title: m.originTitle,
+                                      copyTitle: Transform.title(forOriginTitled: m.originTitle, mode: mode),
+                                      start: m.originStart, time: m.originTime, copyCalendar: names[m.copySide]!)
+                if state.copiesInDoubt[m.originKey] != nil { doubts.append(check) } else { remakes.append(check) }
+            }
             checks += state.pendingDeletions.map {
                 DeletionCheck(pairId: pairId, entry: $0, remainingCalendar: names[$0.remainingSide]!, deletedCalendar: names[$0.remainingSide.other]!)
             }
@@ -205,9 +257,18 @@ public final class SyncCoordinator: ObservableObject {
         pairsInUse = inUse
         checks.sort { ($0.entry.time.startInstant, $0.id) < ($1.entry.time.startInstant, $1.id) }
         if checks != deletionChecks { deletionChecks = checks }
+        doubts.sort { ($0.start, $0.id) < ($1.start, $1.id) }
+        if doubts != copyChecks { copyChecks = doubts }
+        remakes.sort { ($0.start, $0.id) < ($1.start, $1.id) }
+        if remakes != copyRemakes { copyRemakes = remakes }
         if unconfirmed != unconfirmedCopies { unconfirmedCopies = unconfirmed }
-        if toRemake != copiesToRemake { copiesToRemake = toRemake }
         unconfirmedWrites = otherWrites
+    }
+
+    /// Events that were over before this have left the synced days. Taken by the clock the engine
+    /// uses for its window.
+    private var copyDoubtCutoff: Date {
+        config.sync.window.interval(now: Date(), timeZone: .current).start
     }
 
     public func stateStore(forLinked id: String) -> SyncStateStore {
@@ -434,18 +495,24 @@ public final class SyncCoordinator: ObservableObject {
     }
 
     /// One gate for each watched calendar; see `CreateGate`. It starts out knowing the new copies
-    /// of earlier syncs that still wait for their confirmation, whichever pair made them.
+    /// of earlier syncs that still wait for their confirmation, whichever pair made them, and the
+    /// copies the user is asked about. So while two questions are open no new copy goes into that
+    /// calendar: if the account does not send at all, no more than those two are left on this Mac.
     private func createGates(for watched: Set<String>) -> [String: CreateGate] {
         guard !watched.isEmpty else { return [:] }
         var waiting: [String: [String]] = [:]
+        var asked: [String: [String]] = [:]
         for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
-            guard let state = try? pair.store.load(), !state.unconfirmedCreates.isEmpty else { continue }
-            for (side, id) in pair.calendars where watched.contains(id) { waiting[id, default: []] += state.waitingNewCopyIds(on: side) }
+            guard let state = try? pair.store.load(), !state.unconfirmedCreates.isEmpty || !state.copiesInDoubt.isEmpty else { continue }
+            for (side, id) in pair.calendars where watched.contains(id) {
+                waiting[id, default: []] += state.waitingNewCopyIds(on: side)
+                asked[id, default: []] += state.copyIdsInDoubt(on: side)
+            }
         }
         let watch = exchangeWatch
         var gates: [String: CreateGate] = [:]
         for id in watched {
-            gates[id] = CreateGate(waiting: waiting[id] ?? [], confirm: { await watch.waitForAny(of: $0) })
+            gates[id] = CreateGate(waiting: waiting[id] ?? [], asked: asked[id] ?? [], confirm: { await watch.waitForAny(of: $0) })
         }
         return gates
     }
@@ -457,8 +524,8 @@ public final class SyncCoordinator: ObservableObject {
         var reach: ExchangeReach = .reached(Date())
         /// Writes of earlier runs that may not have left this Mac and cannot be made again.
         var doubtfulWrites: [String] = []
-        /// Copies newly marked to be made again.
-        var toRemake = 0
+        /// Copies newly put to the user, because they show no sign of the server.
+        var inDoubt = 0
         /// Earlier writes now known to have arrived.
         var confirmed = 0
 
@@ -469,8 +536,9 @@ public final class SyncCoordinator: ObservableObject {
 
     /// Looks whether macOS reaches Exchange, before anything is written into a calendar of an
     /// Exchange account. With `settling`, also brings the record of earlier writes up to date:
-    /// those that have arrived are confirmed, and copies that did not arrive are marked to be made
-    /// again. Call only while `isSyncing` is set, so that no engine is writing the same records.
+    /// those that have arrived are confirmed, and copies that show no sign of the server after
+    /// their time are put to the user. Call only while `isSyncing` is set, so that no engine is
+    /// writing the same records.
     private func lookAtExchange(settling: Bool) async -> ExchangeLook {
         var result = ExchangeLook()
         result.watched = await watchedCalendarIds()
@@ -502,19 +570,28 @@ public final class SyncCoordinator: ObservableObject {
         var open: [(store: SyncStateStore, state: SyncState)] = []
         var ids: [String] = []
         for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
-            guard let state = try? pair.store.load(), state.earliestUnconfirmedWrite != nil else { continue }
+            guard let state = try? pair.store.load(), state.hasWritesToSettle else { continue }
             open.append((pair.store, state))
-            for (side, id) in pair.calendars where result.watched.contains(id) { ids += state.unconfirmedCopyIds(on: side) }
+            // Also the copies the user is asked about or told the app to make again: one that
+            // shows the server's id after all has arrived, and the matter is closed.
+            for (side, id) in pair.calendars where result.watched.contains(id) {
+                ids += state.unconfirmedCopyIds(on: side) + state.copyIdsInDoubt(on: side) + state.copyIdsToRemake(on: side)
+            }
         }
         guard !open.isEmpty else { return }
         // How each waiting copy stands with the server, asked in one go.
         let standing = ids.isEmpty ? [:] : await exchangeWatch.copies(ids)
         let now = exchangeWatch.now()
+        let past = copyDoubtCutoff
         for (store, loaded) in open {
             var state = loaded
+            let askedBefore = Set(state.copiesInDoubt.keys)
             let outcome = state.settleUnconfirmed(standing: { standing[$0.copyId] }, accounts: look.accounts, reached: look.reach.isReached,
                                                   now: now, doubtAfter: exchangeWatch.doubtAfter)
-            guard outcome.changedSomething else { continue }
+            // After the settling, so that a question raised just now about an event that has left
+            // the synced days does not stand for one sync, counted and never shown.
+            let dropped = state.dropCopyDoubts(before: past)
+            guard outcome.changedSomething || dropped else { continue }
             do {
                 try store.save(state)
             } catch {
@@ -522,13 +599,14 @@ public final class SyncCoordinator: ObservableObject {
                 continue
             }
             result.confirmed += outcome.confirmed
-            result.toRemake += outcome.toRemake
+            // Only the questions that stand after this look are spoken of.
+            result.inDoubt += Set(state.copiesInDoubt.keys).subtracting(askedBefore).count
             result.doubtfulWrites += outcome.doubtfulWrites
         }
         if !result.doubtfulWrites.isEmpty { doubtfulWrites += result.doubtfulWrites }
         if result.confirmed > 0 { logger.info("\(result.confirmed) earlier writes into an Exchange calendar have reached the server") }
-        if result.toRemake > 0 {
-            logger.warning("\(result.toRemake) copies have not reached Exchange, so they may exist on this Mac only. The next sync makes them again.")
+        if result.inDoubt > 0 {
+            logger.warning(Self.doubtMessage(result.inDoubt))
         }
         for action in result.doubtfulWrites {
             logger.warning("May not have reached Exchange, because macOS lost its line to the server right after: \(action). Compare this event with Outlook.")
@@ -540,14 +618,22 @@ public final class SyncCoordinator: ObservableObject {
         var issues = look.doubtfulWrites.map {
             SyncIssue(side: nil, subject: "Exchange", message: "may not have reached Exchange, because macOS lost its line to the server right after: \($0). Compare this event with Outlook.")
         }
-        if look.toRemake > 0 {
-            issues.append(SyncIssue(side: nil, subject: "Exchange", message: "\(look.toRemake) copies have not reached Exchange, so they may exist on this Mac only. The next sync makes them again."))
+        if look.inDoubt > 0 {
+            issues.append(SyncIssue(side: nil, subject: "Exchange", message: Self.doubtMessage(look.inDoubt)))
         }
         return issues
     }
 
+    /// What the app says when copies show no sign of the server after their time.
+    nonisolated static func doubtMessage(_ count: Int) -> String {
+        (count == 1 ? "Exchange has not confirmed 1 copy. It may be there all the same, so nothing is done with it."
+                    : "Exchange has not confirmed \(count) copies. They may be there all the same, so nothing is done with them.")
+            + " Look at Outlook and answer under Settings, Sync."
+    }
+
     /// Looks once more at what still waits for its confirmation, outside a sync. Asking macOS to go
-    /// to its server is also what gets a waiting copy sent. Nothing else is read or written: copies
+    /// to its server is also when it notes the server's id on a copy that has arrived. Nothing
+    /// else is read or written: copies
     /// that a sync held back are made by the next sync, which runs under the usual conditions.
     /// Returns whether anything still waits.
     @discardableResult
@@ -733,6 +819,46 @@ public final class SyncCoordinator: ObservableObject {
         return problem
     }
 
+    // MARK: - Answers about copies Exchange has not confirmed
+
+    /// Takes the user's answer about one such copy. Nothing is written into a calendar by this: a
+    /// copy the user did not find in Outlook is made again by the next sync that reaches Exchange.
+    /// Returns an error text if the answer could not be recorded, in which case the question stays.
+    public func answer(_ check: CopyCheck, _ answer: CopyAnswer) -> String? {
+        // A sync works on the same records and saves them when it is done.
+        guard !isSyncing else { return Self.busyMessage }
+        let store = check.pairId == Self.mainPairId ? stateStore : stateStore(forLinked: check.pairId)
+        var state = loadState(store)
+        defer { refreshStateSummary() }
+        // No longer open: the copy showed the server's id meanwhile, or it is gone.
+        guard state.answerCopyInDoubt(check.key, answer) else { return nil }
+        do {
+            try store.save(state)
+        } catch {
+            return "Could not save your answer: \(describe(error))"
+        }
+        logger.info("Answer for the copy of \"\(check.title)\" in \(check.copyCalendar): \(CopyCheck.consequence(of: answer))")
+        return nil
+    }
+
+    /// Takes back the answer to make a copy again, as long as no sync has done it. Its question is
+    /// open again. Returns an error text if that could not be recorded.
+    public func withdraw(_ remake: CopyCheck) -> String? {
+        guard !isSyncing else { return Self.busyMessage }
+        let store = remake.pairId == Self.mainPairId ? stateStore : stateStore(forLinked: remake.pairId)
+        var state = loadState(store)
+        defer { refreshStateSummary() }
+        // A sync has made it again meanwhile, or the copy showed the server's id.
+        guard state.withdrawRemake(remake.key) else { return nil }
+        do {
+            try store.save(state)
+        } catch {
+            return "Could not save your answer: \(describe(error))"
+        }
+        logger.info("The copy of \"\(remake.title)\" in \(remake.copyCalendar) is not made again after all; its question is open again")
+        return nil
+    }
+
     /// Ends a sync or a decision, and starts the sync that was asked for meanwhile, if any.
     private func finishRun() {
         isSyncing = false
@@ -909,6 +1035,10 @@ public final class SyncCoordinator: ObservableObject {
             lastReport = report
             lastError = report.fatalError ?? report.issues.first.map { "\($0.subject): \($0.message)" }
             refreshStateSummary()
+            if !options.dryRun, report.deferred > 0, !copyChecks.isEmpty {
+                // The engine only knows that earlier copies are not confirmed. Here is what to do about it.
+                logger.warning("\(report.deferred) new copies wait, because Exchange has not confirmed earlier ones. Answer the questions under Settings, Sync, and the next sync goes on.")
+            }
             if !options.dryRun { scheduleFollowUps() }
             if !options.dryRun, report.fatalError == nil, !config.setupConfirmed {
                 updateConfig { $0.setupConfirmed = true }

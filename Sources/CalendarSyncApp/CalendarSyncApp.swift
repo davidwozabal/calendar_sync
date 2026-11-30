@@ -13,7 +13,7 @@ struct CalendarSyncApp: App {
                 .environmentObject(coordinator)
         } label: {
             MenuBarLabel(isSyncing: coordinator.isSyncing, hasError: coordinator.lastError != nil && !coordinator.isSyncing,
-                         hasChecks: !coordinator.deletionChecks.isEmpty)
+                         hasChecks: !coordinator.deletionChecks.isEmpty || !coordinator.copyChecks.isEmpty)
         }
         .menuBarExtraStyle(.menu)
 
@@ -27,7 +27,7 @@ struct CalendarSyncApp: App {
 struct MenuBarLabel: View {
     let isSyncing: Bool
     let hasError: Bool
-    /// Deleted events wait for the user's decision.
+    /// Deleted events, or copies Exchange has not confirmed, wait for the user's answer.
     let hasChecks: Bool
     @Environment(\.openSettings) private var openSettings
     @MainActor private static var firstRunHandled = false
@@ -53,7 +53,12 @@ struct MenuBarLabel: View {
             Self.firstRunHandled = true
             let coordinator = AppDelegate.sharedCoordinator
             await coordinator.refreshSignInStatus()
+            // The question of macOS comes first, so that the window opens only if something is
+            // left to set up after the answer.
+            await coordinator.askForCalendarAccessIfNeeded()
             if !coordinator.isReadyToSync {
+                // Without access nothing else can be set up, so the window opens where that is settled.
+                if coordinator.usesAppleCalendar, coordinator.appleCalendarAccess != .granted { SettingsTab.accounts.select() }
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 NSApp.activate(ignoringOtherApps: true)
                 openSettings()
@@ -71,6 +76,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         coordinator.logger.info("CalendarSync started (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"))")
         DeletionNotifier.shared.start(coordinator: coordinator)
         coordinator.startScheduler()
+        // A new build has to be allowed by macOS again, and nothing syncs until it is. The app asks
+        // at once and by itself. The menu bar label waits for the same question before it decides
+        // whether to open the window.
+        Task { @MainActor in await coordinator.askForCalendarAccessIfNeeded() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -80,7 +89,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// on a Mac with a camera housing in the screen. So opening the app again shows its window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !Diagnostics.isRequested else { return false }
-        AppDelegate.sharedCoordinator.logger.info("Opened again: showing the Settings window")
+        let coordinator = AppDelegate.sharedCoordinator
+        coordinator.logger.info("Opened again: showing the Settings window")
+        // Without calendar access nothing else works: macOS is asked if it has not been, and the
+        // window opens on the tab where access is settled.
+        if coordinator.usesAppleCalendar, EventKitStore.access != .granted {
+            SettingsTab.accounts.select()
+        } else if !coordinator.copyChecks.isEmpty || !coordinator.deletionChecks.isEmpty {
+            // Something waits for an answer, and this may be the only way the user gets to see it.
+            SettingsTab.sync.select()
+        }
+        Task { @MainActor in await coordinator.askForCalendarAccessIfNeeded() }
         NSApp.activate(ignoringOtherApps: true)
         DeletionNotifier.shared.openSettings?()
         // macOS may decline to bring an app without a Dock icon forward. Its window goes to the

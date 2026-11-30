@@ -54,7 +54,8 @@ public final class SyncEngine: @unchecked Sendable {
     ///   - extraForeign: copies that pairs earlier in a dry run would have created.
     ///   - watchedSides: the sides whose calendar belongs to an account the app watches; see
     ///     `ExchangeWatch`. Every write there is recorded until it is known to have reached the
-    ///     server, and a copy marked in `SyncState.copiesToRemake` is made again.
+    ///     server, and a copy the user told the app to make again, `SyncState.remakesApproved`,
+    ///     is made again.
     ///   - createGates: for such a side, what lets new copies in a few at a time until one of them
     ///     is seen on the server; see `CreateGate`. A preview does not ask it.
     ///   - clock: gives the time of each such write. It has to be the clock the look at the account
@@ -458,6 +459,7 @@ public final class SyncEngine: @unchecked Sendable {
             updated.originId = candidate.id!
             updated.originTitle = candidate.title
             updated.originStart = candidate.time.startInstant
+            updated.originTime = candidate.time
             state.upsert(updated)
             state.moveRecords(from: m.originKey, to: updated.originKey)
             guard !options.dryRun else { continue }
@@ -604,8 +606,8 @@ public final class SyncEngine: @unchecked Sendable {
 
             guard let c = copy else {
                 if remakeWanted(m) {
-                    // Its first writing may never have left this Mac, so its absence is not a
-                    // deletion by the user, and there is nothing to ask.
+                    // The user told the app to make this copy again, so its absence is no reason
+                    // to ask about a deletion.
                     remakeTried.insert(o.id!)
                     await remakeCopy(copyProvider, mapping: m, origin: o, copy: nil, expected: expected, originSide: originSide, report: &report)
                     continue
@@ -666,6 +668,7 @@ public final class SyncEngine: @unchecked Sendable {
                     updated.originFingerprint = originFp
                     updated.copyFingerprint = copyFp
                     updated.originStart = o.time.startInstant
+                    updated.originTime = o.time
                     updated.originTitle = o.title
                     updated.copyId = c.id ?? m.copyId
                     state.upsert(updated)
@@ -744,7 +747,7 @@ public final class SyncEngine: @unchecked Sendable {
                         state.upsert(Mapping(originSide: originSide, originId: id, copyId: keep.id!,
                                              originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                              copyFingerprint: Fingerprint.content(of: keep, includeAttendees: false),
-                                             originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
+                                             originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), originTime: o.time))
                         save(&report)
                     }
                 } else {
@@ -878,7 +881,7 @@ public final class SyncEngine: @unchecked Sendable {
             state.upsert(Mapping(originSide: originSide, originId: o.id!, copyId: copyId,
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
-                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
+                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), originTime: o.time))
             noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
             gates[originSide.other]?.created(copyId)
             report.created += 1
@@ -898,7 +901,7 @@ public final class SyncEngine: @unchecked Sendable {
             state.upsert(Mapping(originSide: originSide, originId: o.id!, copyId: stored.id ?? copyId,
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
-                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), driftWrites: drift))
+                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), driftWrites: drift, originTime: o.time))
             noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: false)
             report.updated += 1
             save(&report)
@@ -972,7 +975,7 @@ public final class SyncEngine: @unchecked Sendable {
             state.upsert(Mapping(originSide: originSide, originId: storedOrigin.id ?? o.id!, copyId: storedCopy.id ?? c.id!,
                                  originFingerprint: Fingerprint.content(of: storedOrigin, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: storedCopy, includeAttendees: false),
-                                 originStart: storedOrigin.time.startInstant, originTitle: storedOrigin.title, lastSyncedAt: Date()))
+                                 originStart: storedOrigin.time.startInstant, originTitle: storedOrigin.title, lastSyncedAt: Date(), originTime: storedOrigin.time))
             if copyWritten { noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, storedOrigin.id ?? o.id!), isNew: false) }
             save(&report)
             return originIdChanged ? o.id! : nil
@@ -1049,17 +1052,21 @@ public final class SyncEngine: @unchecked Sendable {
         watchedWrites += 1
     }
 
+    /// Only the user's answer marks a copy to be made again; see `SyncState.copiesInDoubt`. It is
+    /// carried out also where the calendar is not watched, as with the check switched off: the
+    /// user said so, and an answer that nothing ever acts on would stand there for good.
     private func remakeWanted(_ m: Mapping) -> Bool {
-        watched.contains(m.copySide) && state.copiesToRemake.contains(m.originKey)
+        state.remakesApproved[m.originKey] != nil
     }
 
-    /// Makes a copy again whose first writing may never have left this Mac: the old one goes and a
-    /// new one is written, now that the account works. The outcome is the same whether or not the
-    /// old one had reached the server.
+    /// Makes a copy again that the user did not find on the server: the old one goes from this
+    /// Mac and a new one is written, now that the account works. The app never does this on its
+    /// own finding. A copy can be on the server without showing the server's id here, and deleting
+    /// such a copy here may leave the one on the server where it is, next to the new one.
     private func remakeCopy(_ provider: CalendarProvider, mapping m: Mapping, origin o: SyncEvent, copy c: SyncEvent?, expected: SyncEvent, originSide: Side, report: inout SyncReport) async {
         // The new one is a new copy like any other, so the earlier one stays until it may be made.
         guard await mayCreate(on: originSide.other, provider: provider, report: &report) else { return }
-        let action = "Make copy of \(o.summaryLine) again on \(provider.displayName) (the earlier one did not reach the server)"
+        let action = "Make copy of \(o.summaryLine) again on \(provider.displayName) (you did not find the earlier one in Outlook)"
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.remade += 1; return }
@@ -1071,7 +1078,8 @@ public final class SyncEngine: @unchecked Sendable {
             // From here on the pair has no copy. Should creating fail, the next run finds an original
             // without a copy and makes one, which comes to the same.
             state.remove(originSide: originSide, originId: m.originId)
-            state.copiesToRemake.remove(m.originKey)
+            state.remakesApproved.removeValue(forKey: m.originKey)
+            state.copiesInDoubt.removeValue(forKey: m.originKey)
             state.forgetUnconfirmedCopy(m.originKey)
             save(&report)
             let stored = try await provider.createEvent(expected)
@@ -1079,7 +1087,7 @@ public final class SyncEngine: @unchecked Sendable {
             state.upsert(Mapping(originSide: originSide, originId: o.id!, copyId: copyId,
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
-                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date()))
+                                 originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), originTime: o.time))
             noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
             gates[originSide.other]?.created(copyId)
             report.remade += 1

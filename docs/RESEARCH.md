@@ -232,14 +232,22 @@ The app goes by the second. What a real first sync of 16 new copies into an Exch
 on macOS 26.7:
 
 - Every event that came from the server carries a server id of 152 characters. A copy has none when
-  it is written and gets one when the server has taken it. Nothing else changes: the public
-  identifiers stay the same, an Exchange event has no change tag, and the note of changed fields is
-  set on every Exchange event, sent or not.
-- Sending happens in rounds, not at once. No copy had its id 10 seconds after the write. 5 had it
-  after 15 seconds, the copies up to seven days ahead. 10 more got it only in the next round, nearly
-  three minutes later, which started when an app asked macOS to refresh. One took longer still.
-- So a round of the account after a write proves nothing about that write, and asking macOS to
-  refresh is what gets a waiting copy sent. The app asks after every sync until its copies carry ids.
+  it is written. Nothing else changes: the public identifiers stay the same, an Exchange event has
+  no change tag, and the note of changed fields is set on every Exchange event, sent or not.
+- The copies were sent at once. A second Mac signed in to the same account notes in its system log
+  every event it receives from the server, and it received all 16 within 20 seconds of the write.
+- The id is noted later, and not for every event. No copy showed its id 10 seconds after the write.
+  5 showed it after 15 seconds, the copies up to seven days ahead. 10 more showed it only nearly
+  three minutes later, when an app asked macOS to refresh. One showed none after four hours, while
+  the web view of the server had the event.
+- So an id proves that the server has the event, and a missing id proves nothing. The app asks
+  macOS to refresh after every sync so that the ids are noted. A copy that still shows none after
+  ten minutes is put to the user, who can look at the server. The app does not delete and rewrite
+  such a copy by itself: if it is at the server after all, deleting it on the Mac may leave the one
+  on the server in place, next to the new one.
+- The other direction holds as before: copies written while the account was signed out were not on
+  the server hours after the sign-in was back, and they show no id either. From the Mac the two
+  cases look the same.
 - The account's times of its last round move within a second of the asking. A connection to the
   calendars that was opened earlier may still show the old times, so the app reads them through a
   second connection that it empties before each look.

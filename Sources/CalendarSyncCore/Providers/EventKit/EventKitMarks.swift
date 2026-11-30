@@ -163,8 +163,10 @@ extension EventKitObserver {
                                isSyncing: NamedValue.read("isSyncing", from: account).numberValue == 1)
     }
 
-    /// Whether an event carries the server's id. The id is a text. Nothing there means the server
-    /// has not taken the event, and anything else is not what the app knows, so it does not guess.
+    /// Whether an event carries the server's id. The id is a text. Nothing there means that no id
+    /// is noted yet, which is not the same as the server lacking the event: the id is noted late,
+    /// and for some events not for hours. Anything else is not what the app knows, so it does not
+    /// guess.
     static func standing(ofEvent event: NSObject) -> CopyStanding {
         switch NamedValue.read("externalID", from: event) {
         case .text: return .onServer
@@ -320,7 +322,8 @@ public extension EventKitDiagnostics {
                 func line(_ m: (event: EKEvent, marks: ServerMarks, copy: Bool)) -> String {
                     "start=\(m.event.startDate.map(ISO8601.string) ?? "?") created=\(m.event.creationDate.map(ISO8601.string) ?? "none") modified=\(m.event.lastModifiedDate.map(ISO8601.string) ?? "none") copy=\(m.copy ? "yes" : "no") \(ServerMarks.line(for: m.event))"
                 }
-                // Every event that lacks the server's id, which is what an unsent one should look like.
+                // Every event that lacks the server's id. An unsent one looks like that, and so
+                // can one that the server has.
                 let without = marked.filter { $0.marks.serverId.isPresent == false }
                 for m in without.prefix(40) { lines.append("  without server id: \(line(m))") }
                 if without.count > 40 { lines.append("  without server id: and \(without.count - 40) more") }

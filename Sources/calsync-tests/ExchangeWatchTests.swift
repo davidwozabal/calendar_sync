@@ -14,9 +14,14 @@ enum ExchangeWatchTests {
         TestCase(name: "gate: the first new copy goes ahead, the next ones wait until one has arrived", body: gateSteps),
         TestCase(name: "gate: the engine holds new copies back and makes them in a later run", body: engineHeldBack),
         TestCase(name: "watch: a sync waits while Exchange cannot be reached, and goes on after", body: coordinatorHolds),
-        TestCase(name: "watch: when the server takes nothing, two copies wait and no more are made", body: coordinatorSilentFailure),
-        TestCase(name: "watch: copies written as the account drops out are made again later", body: coordinatorRace),
-        TestCase(name: "watch: one copy that lags does not hold up the others", body: coordinatorStraggler),
+        TestCase(name: "watch: when the server takes nothing, two copies wait, no more are made, and the app asks", body: coordinatorSilentFailure),
+        TestCase(name: "watch: copies written as the account drops out are made again only on the user's word", body: coordinatorRace),
+        TestCase(name: "watch: one copy that lags does not hold up the others, and is never made again by the app itself", body: coordinatorStraggler),
+        TestCase(name: "watch: what the build before marked to be made again is a question after the update", body: coordinatorEarlierMarks),
+        TestCase(name: "watch: a change written as the account drops out stays a question until the user answers", body: coordinatorChangeInDoubt),
+        TestCase(name: "watch: a copy the user is asked about does not open the way for new copies", body: coordinatorAskedCopyKeepsGate),
+        TestCase(name: "watch: an answer waits for a running sync, can be taken back, and is carried out with the check off", body: coordinatorAnswerRules),
+        TestCase(name: "watch: a copy of an event that is over is not asked about", body: coordinatorPastEventNotAsked),
         TestCase(name: "watch: a later look confirms what waited, and only the next sync makes what was held back", body: coordinatorFollowUp),
         TestCase(name: "watch: a new copy the user deletes is asked about, not made again", body: coordinatorDeletedCopy),
         TestCase(name: "watch: a wait is not cut short in a task that was cancelled", body: pauseInCancelledTask),
@@ -385,7 +390,9 @@ enum ExchangeWatchTests {
             }
         }
         var gate: CreateGate { CreateGate(confirm: { self.confirm($0) }) }
-        func gate(waiting: [String], limit: Int = 2) -> CreateGate { CreateGate(waiting: waiting, limit: limit, confirm: { self.confirm($0) }) }
+        func gate(waiting: [String], asked: [String] = [], limit: Int = 2) -> CreateGate {
+            CreateGate(waiting: waiting, asked: asked, limit: limit, confirm: { self.confirm($0) })
+        }
     }
 
     private static func gateSteps() async throws {
@@ -448,6 +455,55 @@ enum ExchangeWatchTests {
         expect(await gate.mayCreate())
         gate.created("c1")
         expect(!(await gate.mayCreate()))
+
+        // A copy the user is asked about counts towards the limit, and the gate does not wait for
+        // it once more: the first new copy goes ahead at once.
+        script = Script()
+        gate = script.gate(waiting: [], asked: ["q1"])
+        expect(await gate.mayCreate())
+        expect(script.calls.isEmpty)
+        gate.created("c2")
+        expect(!(await gate.mayCreate()), "two without confirmation, and no more")
+        expectEqual(script.calls, [["c2"]], "only the new copy is waited for")
+        // The new copy arrives, and the rest follow.
+        script = Script([true])
+        gate = script.gate(waiting: [], asked: ["q1"])
+        expect(await gate.mayCreate())
+        gate.created("c2")
+        expect(await gate.mayCreate())
+        expect(gate.opened)
+        // Two questions open: nothing new, and no wait either.
+        script = Script([true])
+        gate = script.gate(waiting: [], asked: ["q1", "q2"])
+        expect(!(await gate.mayCreate()))
+        expect(!(await gate.mayCreate()))
+        expect(script.calls.isEmpty)
+        // One question and one copy that still waits from before: no more unless that copy shows
+        // its id.
+        script = Script([false])
+        gate = script.gate(waiting: ["w1"], asked: ["q1"])
+        expect(!(await gate.mayCreate()))
+        expectEqual(script.calls, [["w1"]])
+        script = Script([true])
+        gate = script.gate(waiting: ["w1"], asked: ["q1"])
+        expect(await gate.mayCreate())
+        expect(gate.opened)
+        // A copy named in both lists counts once.
+        script = Script([false])
+        gate = script.gate(waiting: ["w1"], asked: ["w1"])
+        expect(await gate.mayCreate())
+        expectEqual(script.calls, [["w1"]])
+        // A copy the user is asked about never opens the gate. One whose change is in doubt carried
+        // the server's id all along, so its id says nothing about whether the account sends now.
+        // Here every answer would be yes if that copy were among those asked for.
+        let carriesId = CreateGate(waiting: [], asked: ["q1"], confirm: { $0.contains("q1") })
+        expect(await carriesId.mayCreate())
+        carriesId.created("c1")
+        expect(!(await carriesId.mayCreate()), "the new copy shows no id, and the asked one does not count for it")
+        expect(!carriesId.opened)
+        let waitingToo = CreateGate(waiting: ["w1"], asked: ["q1"], confirm: { $0.contains("q1") })
+        expect(!(await waitingToo.mayCreate()))
+        expect(!waitingToo.opened)
     }
 
     private static func engineHeldBack() async throws {
@@ -492,19 +548,20 @@ enum ExchangeWatchTests {
         expectEqual(h.a.copies.count, 2)
         expectEqual(script.calls.count, 1)
 
-        // A copy that is to be made again is a new copy too: the earlier one stays until it may be made.
+        // A copy the user told the app to make again is a new copy too: the earlier one stays until
+        // it may be made.
         let dentist = h.b.origins.first { $0.title == "Dentist" }!
         let key = Mapping.key(.b, dentist.id!)
         let earlier = h.state.mapping(originSide: .b, originId: dentist.id!)!.copyId
         h.state.forgetUnconfirmedCopy(key)
-        h.state.copiesToRemake = [key]
+        h.state.remakesApproved = [key: .noId]
         script = Script()
         h.gates = [.a: script.gate(waiting: ["w1", "w2"])]
         let stuck = await h.run()
         expectEqual(stuck.remade, 0)
         expectEqual(stuck.deferred, 3)
         expect(h.a.event(earlier) != nil)
-        expectEqual(h.state.copiesToRemake, [key])
+        expectEqual(h.state.remakesApproved, [key: .noId])
 
         // The account takes copies again: the one is made again and the rest follow, each once.
         script = Script([true])
@@ -719,36 +776,80 @@ enum ExchangeWatchTests {
         expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
         expectEqual(c.unconfirmedCopies, 2)
 
-        // Ten minutes after they were first seen waiting they are given up and made again, as the
-        // first copies of that sync. Still nothing arrives, and still only two are at risk.
+        // Ten minutes after they were first seen waiting they still show no id. Whether they are
+        // at the server cannot be told from here, so the app does not make them again: each
+        // becomes a question to the user. Nothing is written, and with two questions open nothing
+        // new goes into the work calendar.
         s.work.calls = []
         s.exchange.advance(400)
         let third = await c.syncNow(automatic: true)
-        expectEqual(third?.remade, 2)
+        expectEqual(third?.remade, 0)
         expectEqual(third?.created, 0)
         expectEqual(third?.deferred, 2)
-        expect(third?.issues.contains { $0.message.hasPrefix("2 copies have not reached Exchange") } == true, third?.issues.map(\.message).joined(separator: " | ") ?? "")
-        expectEqual(s.workCopyTitles, ["Dentist", "Piano"], "one event for each, not two")
-        expect(Set(s.work.copies.compactMap(\.id)).isDisjoint(with: firstCopies))
-        expectEqual(s.workWrites.filter { $0.hasPrefix("create") }.count, 2)
+        expect(third?.issues.contains { $0.message.hasPrefix("Exchange has not confirmed 2 copies.") } == true, third?.issues.map(\.message).joined(separator: " | ") ?? "")
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(Set(s.work.copies.compactMap(\.id)), firstCopies, "the two copies are the events they were")
+        expectEqual(c.copyChecks.map(\.title), ["Dentist", "Piano"], "earliest event first")
+        expectEqual(c.copyChecks.map(\.pairId), [SyncCoordinator.mainPairId, "family"])
+        expectEqual(c.copyChecks.map(\.copyCalendar), ["the work calendar", "the work calendar"])
         expectEqual(c.copiesToRemake, 0)
-        expectEqual(c.unconfirmedCopies, 2)
+        expectEqual(c.unconfirmedCopies, 0, "they wait for the user now, not for a later look")
+        expect(s.mainState.remakesApproved.isEmpty && s.familyState.remakesApproved.isEmpty)
 
-        // The server takes copies again. The two that waited arrive with the look before the sync,
-        // and the rest follow: every original has its copy at work, each once.
+        // However long the questions stay open, nothing is made again and nothing new is written
+        // there. It is said once, not with every sync.
+        s.exchange.advance(3600)
+        let fourth = await c.syncNow(automatic: true)
+        expectEqual(fourth?.remade, 0)
+        expectEqual(fourth?.created, 0)
+        expectEqual(fourth?.deferred, 2)
+        expect(fourth?.issues.isEmpty == true, fourth?.issues.map(\.message).joined(separator: " | ") ?? "")
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(c.copyChecks.count, 2)
+        // A later look has nothing to wait for, so it asks macOS nothing.
+        let asked = s.exchange.refreshes
+        expect(!(await c.lookAtWaitingWrites()))
+        expectEqual(s.exchange.refreshes, asked)
+
+        // The user looks at Outlook. The first copy is there after all: nothing is done with it.
+        expectEqual(c.answer(c.copyChecks[0], .isThere), nil)
+        expectEqual(c.copyChecks.map(\.title), ["Piano"])
+        expectEqual(c.copiesToRemake, 0)
+        // The second is not there: the next sync makes it again.
+        let piano = c.copyChecks[0]
+        expectEqual(c.answer(piano, .makeAgain), nil)
+        expect(c.copyChecks.isEmpty)
+        expectEqual(c.copiesToRemake, 1)
+        expectEqual(s.familyState.remakesApproved.count, 1)
+        expect(s.mainState.remakesApproved.isEmpty)
+        expect(s.workWrites.isEmpty, "an answer writes nothing into a calendar")
+        // An answer to a question that is over changes nothing.
+        expectEqual(c.answer(piano, .makeAgain), nil)
+        expectEqual(c.answer(piano, .isThere), nil)
+        expectEqual(c.copiesToRemake, 1)
+        expect(c.logger.entries.contains { $0.message.contains("Answer for the copy of \"Piano\" in the work calendar: it is not in Outlook") })
+
+        // The server takes copies again, except the two from before. The one the user did not find
+        // is made again, one new event for the old one, and the rest follow. The one the user saw
+        // in Outlook stays the event it was.
+        let earlierPiano = s.work.copies.first { $0.title == "Piano" }!.id!
+        let earlierDentist = s.work.copies.first { $0.title == "Dentist" }!.id!
         s.work.calls = []
         s.exchange.deliver(true)
+        s.exchange.stick(Array(firstCopies))
         s.exchange.advance(300)
         let healed = await c.syncNow(automatic: true)
         expect(healed?.held == false && healed?.fatalError == nil)
+        expectEqual(healed?.remade, 1)
         expectEqual(healed?.created, 2)
-        expectEqual(healed?.remade, 0)
         expectEqual(healed?.deferred, 0)
         expect(healed?.issues.isEmpty == true, healed?.issues.map(\.message).joined(separator: " | ") ?? "")
-        expectEqual(s.workWrites, ["create:Choir", "create:Judo"])
+        expectEqual(s.workWrites, ["delete:\(earlierPiano)", "create:Piano", "create:Choir", "create:Judo"])
         expectEqual(s.workCopyTitles, ["Choir", "Dentist", "Judo", "Piano"])
+        expectEqual(s.work.copies.first { $0.title == "Dentist" }?.id, earlierDentist)
         expectEqual(c.unconfirmedCopies, 0)
         expectEqual(c.copiesToRemake, 0)
+        expect(c.copyChecks.isEmpty)
         // The originals and the work event were never touched, and no question was raised.
         expectEqual(s.base.origins.map(\.title), ["Dentist"])
         expectEqual(s.base.event(dentist.id!), dentist)
@@ -804,8 +905,25 @@ enum ExchangeWatchTests {
         expect(s.workWrites.isEmpty)
         expectEqual(s.mainState.waitingSince.count + s.familyState.waitingSince.count, 2, "now their clock runs")
 
-        // Ten minutes with the account at work and they are still not there: each is made again,
-        // one new event for one old one, and this time they arrive. The third copy follows.
+        // Ten minutes with the account at work and they still show no id. The app asks, and makes
+        // nothing again by itself: it cannot tell these two from a copy that is at the server and
+        // only never showed its id.
+        s.exchange.advance(600)
+        let asking = await c.syncNow(automatic: true)
+        expect(asking?.held == false && asking?.fatalError == nil)
+        expectEqual(asking?.remade, 0)
+        expectEqual(asking?.created, 0)
+        expectEqual(asking?.deferred, 1)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(c.copyChecks.map(\.title), ["Dentist", "Piano"])
+        expectEqual(c.copiesToRemake, 0)
+        expectEqual(Set(s.work.copies.compactMap(\.id)), firstCopies)
+
+        // The user does not find them in Outlook and says so for both. Each is made again, one new
+        // event for one old one, and this time they arrive. The third copy follows.
+        for check in c.copyChecks { expectEqual(c.answer(check, .makeAgain), nil) }
+        expectEqual(c.copiesToRemake, 2)
+        expect(c.copyChecks.isEmpty)
         s.exchange.advance(600)
         let healed = await c.syncNow(automatic: true)
         expect(healed?.held == false && healed?.fatalError == nil)
@@ -852,25 +970,402 @@ enum ExchangeWatchTests {
         expect(!(await c.lookAtWaitingWrites()))
         expectEqual(c.unconfirmedCopies, 0)
         expectEqual(c.copiesToRemake, 0)
+        expect(c.copyChecks.isEmpty)
         expect(s.work.event(lagging[0]) != nil)
 
-        // Had it never arrived, it would have been made again after ten minutes, and only it.
+        // Its id never shows, as with the copy of 30 November 2026 that was at the server all
+        // along. After ten minutes the app asks about it, and about it only. It writes nothing.
         let t = Setup()
+        let d = t.coordinator
         for (index, title) in ["Piano", "Choir", "Judo"].enumerated() {
             t.family.add(SyncEvent(title: title, time: t.time(day: 2 + index, hour: 16)))
         }
         t.exchange.stick(["a-1"])
-        await t.coordinator.syncNow()
-        expectEqual(t.coordinator.unconfirmedCopies, 1)
+        await d.syncNow()
+        expectEqual(d.unconfirmedCopies, 1)
         t.exchange.advance(300)
-        expectEqual(await t.coordinator.syncNow(automatic: true)?.changes, 0)
+        expectEqual(await d.syncNow(automatic: true)?.changes, 0)
         t.exchange.advance(400)
         t.work.calls = []
-        let again = await t.coordinator.syncNow(automatic: true)
-        expectEqual(again?.remade, 1)
-        expectEqual(t.workWrites.count, 2, "one deletion and one new copy")
+        let again = await d.syncNow(automatic: true)
+        expectEqual(again?.remade, 0)
+        expectEqual(again?.changes, 0)
+        expect(t.workWrites.isEmpty, t.workWrites.joined(separator: ","))
+        expectEqual(d.copyChecks.map(\.title), ["Piano"])
+        expectEqual(d.unconfirmedCopies, 0)
+        expectEqual(d.copiesToRemake, 0)
         expectEqual(t.workCopyTitles, ["Choir", "Judo", "Piano"])
-        expectEqual(t.coordinator.unconfirmedCopies, 0)
+        // What the question says.
+        let check = d.copyChecks[0]
+        expectEqual(check.id, "family/copy/\(check.key)")
+        expectEqual(check.shownTitle, "Piano")
+        expect(check.explanation.hasPrefix("Exchange has not confirmed this copy in the work calendar. It may be there all the same."), check.explanation)
+        expect(check.explanation.contains("Look at that day in Outlook."), check.explanation)
+        expectEqual(CopyCheck.label(for: .isThere), "It Is in Outlook")
+        expectEqual(CopyCheck.label(for: .makeAgain), "Not in Outlook, Make It Again")
+        expectEqual(CopyCheck(pairId: "p", key: "k", title: "", start: at(0), copyCalendar: "x").shownTitle, "(No title)")
+        // Day and both times, as the deleted events show them.
+        let utc = TimeZone(identifier: "UTC")!
+        expectEqual(check.time, t.family.origins.first { $0.title == "Piano" }?.time)
+        expectEqual(check.when(timeZone: utc), DeletionCheck.when(check.time!, timeZone: utc))
+        expect(check.when(timeZone: utc).contains(" – "), check.when(timeZone: utc))
+        expectEqual(check.doubt, .noId)
+        expectEqual(check.copyTitle, "Piano")
+
+        // One open question does not stop new copies, and does not hold them up: the next one goes
+        // ahead at once, and its id shows that the account works.
+        t.family.add(SyncEvent(title: "Swimming", time: t.time(day: 6, hour: 16)))
+        t.exchange.advance(600)
+        t.work.calls = []
+        let more = await d.syncNow(automatic: true)
+        expectEqual(more?.created, 1)
+        expectEqual(more?.deferred, 0)
+        expectEqual(more?.remade, 0)
+        expectEqual(t.workWrites, ["create:Swimming"])
+        expectEqual(d.copyChecks.map(\.title), ["Piano"], "the question stays as it is")
+        expectEqual(d.unconfirmedCopies, 0)
+
+        // The user sees the copy in Outlook and says so. That is the end of it: the copy stays the
+        // event it was, and nothing is ever written for it.
+        let pianoId = t.work.copies.first { $0.title == "Piano" }!.id!
+        expectEqual(d.answer(check, .isThere), nil)
+        expect(d.copyChecks.isEmpty)
+        t.exchange.advance(600)
+        t.work.calls = []
+        expectEqual(await d.syncNow(automatic: true)?.changes, 0)
+        expect(t.workWrites.isEmpty)
+        expectEqual(t.work.copies.first { $0.title == "Piano" }?.id, pianoId)
+        expectEqual(t.workCopyTitles, ["Choir", "Judo", "Piano", "Swimming"])
+
+        // A question also ends by itself when the id shows up after all, however late. And if the
+        // user had already said "make it again", that is called off: a copy that carries the
+        // server's id is there.
+        let u = Setup()
+        let e = u.coordinator
+        u.family.add(SyncEvent(title: "Piano", time: u.time(day: 2, hour: 16)))
+        u.family.add(SyncEvent(title: "Choir", time: u.time(day: 3, hour: 16)))
+        u.exchange.stick(["a-1", "a-2"])
+        await e.syncNow()
+        u.exchange.advance(700)
+        await e.syncNow(automatic: true)
+        expectEqual(e.copyChecks.map(\.title), ["Piano", "Choir"])
+        expectEqual(e.answer(e.copyChecks[1], .makeAgain), nil)
+        expectEqual(e.copiesToRemake, 1)
+        expectEqual(e.copyChecks.map(\.title), ["Piano"])
+        u.exchange.unstick()
+        u.exchange.advance(7200)
+        u.work.calls = []
+        let late = await e.syncNow(automatic: true)
+        expectEqual(late?.remade, 0)
+        expectEqual(late?.changes, 0)
+        expect(u.workWrites.isEmpty, u.workWrites.joined(separator: ","))
+        expect(e.copyChecks.isEmpty)
+        expectEqual(e.copiesToRemake, 0)
+        expectEqual(u.workCopyTitles, ["Choir", "Piano"])
+        expect(e.logger.entries.contains { $0.message == "2 earlier writes into an Exchange calendar have reached the server" })
+    }
+
+    @MainActor
+    private static func coordinatorEarlierMarks() async throws {
+        let s = Setup()
+        let c = s.coordinator
+        let dentist = s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
+        // The copy is at the server and its id never showed here.
+        s.exchange.stick(["a-1"])
+        await c.syncNow()
+        expectEqual(c.unconfirmedCopies, 1)
+        let copy = s.work.copies.first!.id!
+        let key = Mapping.key(.b, dentist.id!)
+
+        // The build before this one gave it ten minutes and then marked it to be made again by the
+        // next sync. Its records are on the disk when the new build starts.
+        var state = s.mainState
+        state.forgetUnconfirmedCopy(key)
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder.sync.encode(state)) as! [String: Any]
+        json["copiesToRemake"] = [key]
+        json.removeValue(forKey: "copiesInDoubt")
+        json.removeValue(forKey: "remakesApproved")
+        try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]).write(to: c.stateStore.url, options: [.atomic])
+        expectEqual(s.mainState.copiesInDoubt, [key: .change])
+        expect(s.mainState.remakesApproved.isEmpty)
+
+        // The new build reads the mark as a question, and its syncs leave the copy alone.
+        c.refreshStateSummary()
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        expectEqual(c.copiesToRemake, 0)
+        s.work.calls = []
+        s.exchange.advance(900)
+        let report = await c.syncNow()
+        expectEqual(report?.remade, 0)
+        expectEqual(report?.changes, 0)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(s.work.copies.map(\.id), [copy])
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        expectEqual(c.copyChecks.first?.doubt, .change)
+        // Why the earlier build marked it is not on record: for a missing id, or for a change
+        // written as the account failed. So the question does not end by itself when the copy
+        // shows the server's id. Only an answer ends it.
+        s.exchange.unstick()
+        s.exchange.advance(900)
+        expectEqual(await c.syncNow()?.changes, 0)
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        expect(!c.logger.entries.contains { $0.message.contains("have reached the server") })
+        // The preview says the same: nothing would be made again.
+        let preview = await c.syncNow(dryRun: true)
+        expectEqual(preview?.remade, 0)
+        expectEqual(preview?.changes, 0)
+        // And the old mark is gone from the file once the state has been saved again.
+        expectEqual(c.answer(c.copyChecks[0], .isThere), nil)
+        let saved = try String(contentsOf: c.stateStore.url, encoding: .utf8)
+        expect(!saved.contains("copiesToRemake"), "the old mark is not written again")
+        expect(s.mainState.copiesInDoubt.isEmpty && s.mainState.remakesApproved.isEmpty)
+        expectEqual(await c.syncNow()?.changes, 0)
+        expectEqual(s.work.copies.map(\.id), [copy])
+    }
+
+    @MainActor
+    private static func coordinatorChangeInDoubt() async throws {
+        let s = Setup()
+        let c = s.coordinator
+        let dentist = s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
+        await c.syncNow()
+        let copy = s.work.copies.first!.id!
+        expectEqual(c.unconfirmedCopies, 0, "the copy carries the server's id")
+
+        // The original moves. The app writes the new time into the copy at work, and a moment
+        // later macOS has lost the sign-in.
+        s.exchange.advance(600)
+        s.base.edit(dentist.id!) { $0.time = s.time(day: 2, hour: 17) }
+        s.exchange.be(.failing(7), afterRounds: 1)
+        let moved = await c.syncNow()
+        expectEqual(moved?.updated, 1)
+        expectEqual(s.work.event(copy)?.time, s.time(day: 2, hour: 17))
+        // The copy is at the server, with its id. Whether its new time got there cannot be told,
+        // and the id says nothing about it. So the app asks, with the words for this case.
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        expectEqual(c.copyChecks.first?.doubt, .change)
+        expect(c.copyChecks.first?.explanation.hasPrefix("The app could not confirm that Exchange has this copy in the work calendar as it stands here. Look at that day in Outlook: it should be there at this time.") == true,
+               c.copyChecks.first?.explanation ?? "")
+        expect(moved?.issues.contains { $0.message.hasPrefix("Exchange has not confirmed 1 copy.") } == true, moved?.issues.map(\.message).joined(separator: " | ") ?? "")
+        expectEqual(c.copiesToRemake, 0)
+        expectEqual(c.unconfirmedCopies, 0)
+
+        // Signed in again. A round after that does not send what was written before, so neither a
+        // look nor a sync ends the question, and nothing is called arrived.
+        s.exchange.be(.working)
+        s.exchange.advance(600)
+        s.work.calls = []
+        let said = c.logger.entries.count
+        let back = await c.syncNow(automatic: true)
+        expectEqual(back?.changes, 0)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        s.exchange.advance(3600)
+        expectEqual(await c.syncNow(automatic: true)?.changes, 0)
+        expectEqual(c.copyChecks.count, 1)
+        expect(!c.logger.entries.dropFirst(said).contains { $0.message.contains("have reached the server") })
+
+        // Outlook still shows the old time, and the user says so. The copy carries the server's
+        // id, and that does not call the answer off: the copy is made again, one for one.
+        expectEqual(c.answer(c.copyChecks[0], .makeAgain), nil)
+        expectEqual(c.copyRemakes.map(\.title), ["Dentist"])
+        expectEqual(c.copyRemakes.first?.doubt, .change)
+        s.exchange.advance(600)
+        s.work.calls = []
+        let redone = await c.syncNow(automatic: true)
+        expectEqual(redone?.remade, 1)
+        expectEqual(s.workWrites, ["delete:\(copy)", "create:Dentist"])
+        expectEqual(s.work.copies.count, 1)
+        expectEqual(s.work.copies.first?.time, s.time(day: 2, hour: 17))
+        expect(c.copyChecks.isEmpty && c.copyRemakes.isEmpty)
+        expectEqual(c.unconfirmedCopies, 0)
+        expectEqual(await c.syncNow(automatic: true)?.changes, 0)
+        expectEqual(s.base.event(dentist.id!)?.time, s.time(day: 2, hour: 17), "the original was never touched")
+    }
+
+    @MainActor
+    private static func coordinatorAskedCopyKeepsGate() async throws {
+        let s = Setup()
+        let c = s.coordinator
+        let dentist = s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
+        await c.syncNow()
+        let copy = s.work.copies.first!.id!
+        // A change to that copy is in doubt, as in the test before. The copy carries the server's id.
+        s.exchange.advance(600)
+        s.base.edit(dentist.id!) { $0.time = s.time(day: 2, hour: 17) }
+        s.exchange.be(.failing(7), afterRounds: 1)
+        await c.syncNow()
+        expectEqual(c.copyChecks.first?.doubt, .change)
+
+        // The account answers every look again, and the server takes nothing: no new copy gets an
+        // id. Five new events wait in the other calendar.
+        s.exchange.be(.working)
+        s.exchange.deliver(false)
+        s.exchange.advance(600)
+        for (index, title) in ["Piano", "Choir", "Judo", "Chess", "Swim"].enumerated() {
+            s.base.add(SyncEvent(title: title, time: s.time(day: 3, hour: 9 + index)))
+        }
+        s.work.calls = []
+        let held = await c.syncNow(automatic: true)
+        // The id of the copy in question must not pass for a sign that the account sends. With one
+        // question open, one new copy is written and then no more.
+        expectEqual(s.workWrites.filter { $0.hasPrefix("create") }.count, 1, s.workWrites.joined(separator: ","))
+        expectEqual(held?.created, 1)
+        expectEqual(held?.deferred, 4)
+        expectEqual(s.work.copies.count, 2)
+        expect(s.work.copies.contains { $0.id == copy })
+        expectEqual(c.copyChecks.count, 1)
+        // The next sync finds one copy waiting and one in question: nothing new.
+        s.work.calls = []
+        s.exchange.advance(300)
+        let still = await c.syncNow(automatic: true)
+        expectEqual(still?.created, 0)
+        expectEqual(still?.deferred, 4)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+
+        // The server takes copies again. The one that waited arrives, and a new copy that shows
+        // its id opens the way for the rest. The question stays, since nothing has answered it.
+        s.exchange.deliver(true)
+        s.exchange.advance(300)
+        s.work.calls = []
+        let healed = await c.syncNow(automatic: true)
+        expectEqual(healed?.created, 4)
+        expectEqual(healed?.deferred, 0)
+        expectEqual(s.work.copies.count, 6)
+        expectEqual(c.copyChecks.map(\.title), ["Dentist"])
+        expectEqual(c.copyChecks.first?.doubt, .change)
+        expectEqual(c.unconfirmedCopies, 0)
+    }
+
+    @MainActor
+    private static func coordinatorAnswerRules() async throws {
+        let s = Setup()
+        let c = s.coordinator
+        // Copies from Family carry a fixed title at work here, and one of the events lasts all day.
+        c.updateDirectionOptions(pairId: "family", intoWork: true) { $0.titleMode = .fixed("Busy") }
+        let day = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3 * 86400)
+        let allDay = EventTime.allDay(start: CalendarDay(date: day, in: .current), endExclusive: CalendarDay(date: day.addingTimeInterval(86400), in: .current))
+        s.family.add(SyncEvent(title: "School trip", time: allDay))
+        s.family.add(SyncEvent(title: "Piano", time: s.time(day: 4, hour: 16)))
+        s.exchange.stick(["a-1", "a-2"])
+        await c.syncNow()
+        s.exchange.advance(700)
+        await c.syncNow(automatic: true)
+        expectEqual(c.copyChecks.map(\.title), ["School trip", "Piano"])
+
+        // The question shows what to look for in Outlook: the right day, no clock time for an event
+        // that lasts all day, and the title the copy carries there.
+        let trip = c.copyChecks[0]
+        let utc = TimeZone(identifier: "UTC")!
+        expectEqual(trip.time, allDay)
+        expectEqual(trip.when(), DeletionCheck.when(allDay))
+        expect(trip.when().hasSuffix(", all day"), trip.when())
+        expectEqual(trip.copyTitle, "Busy")
+        expectEqual(trip.shownTitle, "School trip")
+        expect(trip.explanation.contains("There it is titled \"Busy\"."), trip.explanation)
+        expect(!CopyCheck(pairId: "p", key: "k", title: "Trip", start: at(0), copyCalendar: "x").explanation.contains("titled"))
+        // A pair recorded by an earlier build knows the start only. A start at midnight UTC is
+        // read as all day, with the other reading next to it.
+        let midnight = Date(timeIntervalSince1970: 20_791 * 86_400)
+        let earlier = CopyCheck(pairId: "p", key: "k", title: "Trip", start: midnight, copyCalendar: "x")
+        expect(earlier.when(timeZone: utc).contains(", all day (or "), earlier.when(timeZone: utc))
+        let timed = CopyCheck(pairId: "p", key: "k", title: "Trip", start: midnight.addingTimeInterval(15 * 3600), copyCalendar: "x")
+        expect(!timed.when(timeZone: utc).contains("all day"), timed.when(timeZone: utc))
+
+        // While a sync runs, an answer is refused and nothing changes.
+        var slow = s.exchange.watch
+        let refresh = slow.refresh
+        slow.refresh = {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            await refresh()
+        }
+        c.exchangeWatch = slow
+        let running = Task { await c.syncNow(automatic: true) }
+        for _ in 0..<3000 where !c.isSyncing { try? await Task.sleep(nanoseconds: 1_000_000) }
+        expect(c.isSyncing)
+        expectEqual(c.answer(trip, .makeAgain), SyncCoordinator.busyMessage)
+        expectEqual(c.withdraw(trip), SyncCoordinator.busyMessage)
+        _ = await running.value
+        await s.settle()
+        c.exchangeWatch = s.exchange.watch
+        expectEqual(c.copyChecks.count, 2)
+        expectEqual(c.copiesToRemake, 0)
+
+        // "Make it again" can be taken back until a sync has done it. The question is open again.
+        expectEqual(c.answer(trip, .makeAgain), nil)
+        expectEqual(c.copyRemakes.map(\.title), ["School trip"])
+        expectEqual(c.copyChecks.map(\.title), ["Piano"])
+        expectEqual(c.withdraw(c.copyRemakes[0]), nil)
+        expect(c.copyRemakes.isEmpty)
+        expectEqual(c.copyChecks.map(\.title), ["School trip", "Piano"])
+        s.exchange.advance(600)
+        s.work.calls = []
+        expectEqual(await c.syncNow(automatic: true)?.remade, 0)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+        expectEqual(c.withdraw(trip), nil, "nothing left to take back")
+        expectEqual(c.copyChecks.count, 2)
+
+        // The check is switched off after the answer. The user's word is carried out all the same,
+        // so that it does not stand there for good, and the other question stays open.
+        expectEqual(c.answer(c.copyChecks[0], .makeAgain), nil)
+        c.updateConfig { $0.checkExchange = false }
+        s.work.calls = []
+        let off = await c.syncNow()
+        expectEqual(off?.remade, 1)
+        expect(c.copyRemakes.isEmpty)
+        expectEqual(s.workWrites.filter { $0.hasPrefix("create") }, ["create:Busy"])
+        expectEqual(s.workWrites.filter { $0.hasPrefix("delete") }, ["delete:a-1"])
+        expectEqual(c.copyChecks.map(\.title), ["Piano"])
+        c.updateConfig { $0.checkExchange = true }
+
+        // An event that began before the synced days and still runs is still synced, so its
+        // question stays where the user can answer it.
+        var state = s.familyState
+        let index = state.mappings.firstIndex { $0.originTitle == "Piano" }!
+        let longAgo = Date().addingTimeInterval(-40 * 86_400)
+        state.mappings[index].originStart = longAgo
+        state.mappings[index].originTime = .timed(start: longAgo, end: Date().addingTimeInterval(2 * 86_400), timeZone: nil)
+        try c.stateStore(forLinked: "family").save(state)
+        c.refreshStateSummary()
+        expectEqual(c.copyChecks.map(\.title), ["Piano"])
+        // An event that has left the synced days: its question is over. It is not shown any more,
+        // and the next look takes it off the record, so it cannot hold new copies back.
+        state.mappings[index].originTime = .timed(start: longAgo, end: longAgo.addingTimeInterval(3600), timeZone: nil)
+        try c.stateStore(forLinked: "family").save(state)
+        c.refreshStateSummary()
+        expect(c.copyChecks.isEmpty)
+        expectEqual(s.familyState.copiesInDoubt.count, 1)
+        s.exchange.advance(600)
+        await c.syncNow(automatic: true)
+        expect(s.familyState.copiesInDoubt.isEmpty)
+        expect(c.copyChecks.isEmpty)
+    }
+
+    @MainActor
+    private static func coordinatorPastEventNotAsked() async throws {
+        let s = Setup()
+        let c = s.coordinator
+        s.base.add(SyncEvent(title: "Dentist", time: s.time(day: 2, hour: 15)))
+        s.exchange.stick(["a-1"])
+        await c.syncNow()
+        expectEqual(c.unconfirmedCopies, 1)
+        expectEqual(s.mainState.waitingSince.count, 1)
+        // The record says the event was over long ago, as for a copy that still waits when its
+        // event has left the synced days.
+        var state = s.mainState
+        let longAgo = Date().addingTimeInterval(-40 * 86_400)
+        state.mappings[0].originStart = longAgo
+        state.mappings[0].originTime = .timed(start: longAgo, end: longAgo.addingTimeInterval(3600), timeZone: nil)
+        try c.stateStore.save(state)
+        // Its time to show the id runs out. A question about it would be over at once, so none is
+        // raised: nothing is said, nothing is shown, and nothing is left to hold new copies back.
+        s.exchange.advance(700)
+        let later = await c.syncNow(automatic: true)
+        expect(later?.issues.contains { $0.message.hasPrefix("Exchange has not confirmed") } != true, later?.issues.map(\.message).joined(separator: " | ") ?? "")
+        expect(!c.logger.entries.contains { $0.message.hasPrefix("Exchange has not confirmed") })
+        expect(c.copyChecks.isEmpty)
+        expect(s.mainState.copiesInDoubt.isEmpty && s.mainState.unconfirmedCopies.isEmpty)
+        expectEqual(c.unconfirmedCopies, 0)
     }
 
     @MainActor
@@ -955,24 +1450,48 @@ enum ExchangeWatchTests {
         expectEqual(c.deletionChecks.count, 1)
         expectEqual(c.unconfirmedCopies, 1, "the record of the copy that is gone was dropped")
 
-        // Ten minutes on, the copy that still waits is given up and made again. The deleted one is
-        // not: it stays gone, and its question stays open.
+        // Ten minutes on, the app asks about the copy that still waits, and writes nothing. The
+        // deleted one is no part of that: it stays gone, and its own question stays open.
         s.work.calls = []
         s.exchange.advance(400)
         let later = await c.syncNow(automatic: true)
-        expectEqual(later?.remade, 1)
+        expectEqual(later?.remade, 0)
         expectEqual(later?.created, 0)
         expectEqual(s.workCopyTitles, ["Choir"])
-        expectEqual(s.workWrites.filter { $0.hasPrefix("create") }, ["create:Choir"])
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
         expectEqual(c.deletionChecks.count, 1)
+        expectEqual(c.copyChecks.map(\.title), ["Choir"])
         expectEqual(c.copiesToRemake, 0)
-        // And it stays that way.
+        // The server takes it after all. Its question ends by itself, and the rest stays that way.
         s.exchange.deliver(true)
         s.exchange.advance(900)
         await c.syncNow(automatic: true)
         expectEqual(s.workCopyTitles, ["Choir"])
         expectEqual(c.deletionChecks.count, 1)
+        expect(c.copyChecks.isEmpty)
         expectEqual(c.unconfirmedCopies, 0)
+        expect(s.workWrites.isEmpty, s.workWrites.joined(separator: ","))
+
+        // A copy the user is asked about and then deletes at work: the question about its arrival
+        // ends, and the deletion is asked about like any other.
+        let t = Setup()
+        let d = t.coordinator
+        d.updateConfig { $0.sync.copyDeletionPolicy = .ask }
+        t.family.add(SyncEvent(title: "Judo", time: t.time(day: 2, hour: 16)))
+        t.exchange.stick(["a-1"])
+        await d.syncNow()
+        t.exchange.advance(700)
+        await d.syncNow(automatic: true)
+        expectEqual(d.copyChecks.map(\.title), ["Judo"])
+        t.work.remove(t.work.copies.first!.id!)
+        t.exchange.advance(600)
+        t.work.calls = []
+        let gone = await d.syncNow(automatic: true)
+        expectEqual(gone?.remade, 0)
+        expectEqual(gone?.created, 0)
+        expect(d.copyChecks.isEmpty)
+        expectEqual(d.deletionChecks.count, 1)
+        expect(t.workWrites.isEmpty, t.workWrites.joined(separator: ","))
     }
 
     private static func pauseInCancelledTask() async throws {

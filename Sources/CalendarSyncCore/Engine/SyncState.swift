@@ -16,8 +16,11 @@ public struct Mapping: Codable, Hashable, Sendable {
     public var lastSyncedAt: Date
     /// How many times the copy was put back without its origin changing. See `SyncEngine.maxDriftWrites`.
     public var driftWrites: Int?
+    /// When the origin takes place, as last seen: all day or with its two times. For showing the
+    /// event to the user; a pair recorded by an earlier build has none.
+    public var originTime: EventTime?
 
-    public init(originSide: Side, originId: String, copyId: String, originFingerprint: String, copyFingerprint: String, originStart: Date, originTitle: String, lastSyncedAt: Date, driftWrites: Int? = nil) {
+    public init(originSide: Side, originId: String, copyId: String, originFingerprint: String, copyFingerprint: String, originStart: Date, originTitle: String, lastSyncedAt: Date, driftWrites: Int? = nil, originTime: EventTime? = nil) {
         self.originSide = originSide
         self.originId = originId
         self.copyId = copyId
@@ -27,9 +30,16 @@ public struct Mapping: Codable, Hashable, Sendable {
         self.originTitle = originTitle
         self.lastSyncedAt = lastSyncedAt
         self.driftWrites = driftWrites
+        self.originTime = originTime
     }
 
     public var copySide: Side { originSide.other }
+
+    /// Whether the origin, as last seen, was over before `cutoff`. A pair recorded by an earlier
+    /// build knows the start only and goes by that.
+    public func originEnded(before cutoff: Date) -> Bool {
+        (originTime?.endInstant ?? originStart) < cutoff
+    }
     public var originKey: String { Mapping.key(originSide, originId) }
     public var copyKey: String { Mapping.key(copySide, copyId) }
 
@@ -109,6 +119,26 @@ public enum DeletionDecision: String, Codable, Sendable {
     case keep
 }
 
+/// Why the app asks the user about a copy; see `SyncState.copiesInDoubt`.
+public enum CopyDoubt: String, Codable, Sendable {
+    /// A copy the app created shows no id from the server after its time to arrive. It may be
+    /// there all the same. If the id shows up later, the question is over.
+    case noId
+    /// The app could not confirm that the server has the copy as it stands here: the app changed
+    /// it and the change is not confirmed, because the account failed just then or because the
+    /// copy shows no id, or an earlier build marked it. An id says that the server has the copy,
+    /// not that it has the change, so only the user's answer ends this question.
+    case change
+}
+
+/// The user's answer about a copy that Exchange has not confirmed; see `SyncState.copiesInDoubt`.
+public enum CopyAnswer: String, Codable, Sendable {
+    /// The user sees it in Outlook, so it has arrived. Nothing is done.
+    case isThere
+    /// The user does not see it in Outlook. The next sync makes the copy again.
+    case makeAgain
+}
+
 /// A change to one of the user's own events, or a deletion, in a calendar whose account the app
 /// watches; see `ExchangeWatch`. Unlike a copy it cannot be made again. If it turns out that it
 /// may not have left this Mac, all the app can do is say so.
@@ -154,16 +184,28 @@ public struct SyncState: Codable, Sendable {
     /// carries the server's id, which a changed one carried before.
     public var unconfirmedCreates: Set<String> = []
     /// When the app first saw such a copy without the server's id while its account was at work.
-    /// From then on the copy has a set time to arrive before it is made again. A look that finds
-    /// the account out of reach clears it, so that the time starts over when the account is back.
+    /// From then on the copy has a set time to show the id before the app asks the user about it.
+    /// A look that finds the account out of reach clears it, so that the time starts over when the
+    /// account is back.
     public var waitingSince: [String: Date] = [:]
-    /// Copies to make again, by the key of their original. They did not reach the server, so they
-    /// may exist on this Mac only.
-    public var copiesToRemake: Set<String> = []
+    /// Copies the app asks the user about, by the key of their original, with the reason. Mostly
+    /// these still show no id from the server after that time. Whether such a copy is on the
+    /// server cannot be told on this Mac: one written on 30 November 2026 reached the server within
+    /// seconds and showed no id hours later. Making it again could leave two at work. So the app
+    /// does nothing with it and asks the user, who can look at Outlook; see `CopyAnswer`.
+    public var copiesInDoubt: [String: CopyDoubt] = [:]
+    /// Copies the user did not find in Outlook and told the app to make again, by the key of their
+    /// original, with the reason the question had. Only the user's answer puts a copy here.
+    public var remakesApproved: [String: CopyDoubt] = [:]
     /// Other writes into such a calendar that are not known to have reached the server yet.
     public var unconfirmedWrites: [UnconfirmedWrite] = []
 
     public init() {}
+
+    /// Keys that only earlier builds wrote.
+    private enum EarlierKeys: String, CodingKey {
+        case copiesToRemake
+    }
 
     /// A state saved by an earlier version lacks the newer keys. A missing key takes its default;
     /// failing instead would set the file aside as unreadable and lose every pair.
@@ -183,7 +225,16 @@ public struct SyncState: Codable, Sendable {
         unconfirmedCopies = try c.decodeIfPresent([String: Date].self, forKey: .unconfirmedCopies) ?? unconfirmedCopies
         unconfirmedCreates = try c.decodeIfPresent(Set<String>.self, forKey: .unconfirmedCreates) ?? unconfirmedCreates
         waitingSince = try c.decodeIfPresent([String: Date].self, forKey: .waitingSince) ?? waitingSince
-        copiesToRemake = try c.decodeIfPresent(Set<String>.self, forKey: .copiesToRemake) ?? copiesToRemake
+        copiesInDoubt = try c.decodeIfPresent([String: CopyDoubt].self, forKey: .copiesInDoubt) ?? copiesInDoubt
+        remakesApproved = try c.decodeIfPresent([String: CopyDoubt].self, forKey: .remakesApproved) ?? remakesApproved
+        // Earlier builds marked a copy to be made again by themselves: one without the server's id,
+        // or one whose change was written as the account failed. That is the user's decision now,
+        // so what such a build marked becomes a question. Which of the two it was is not recorded,
+        // so the question is of the kind that only an answer ends.
+        let earlier = try decoder.container(keyedBy: EarlierKeys.self)
+        for key in try earlier.decodeIfPresent(Set<String>.self, forKey: .copiesToRemake) ?? [] where copiesInDoubt[key] == nil && remakesApproved[key] == nil {
+            copiesInDoubt[key] = .change
+        }
         unconfirmedWrites = try c.decodeIfPresent([UnconfirmedWrite].self, forKey: .unconfirmedWrites) ?? unconfirmedWrites
     }
 
@@ -272,15 +323,17 @@ public struct SyncState: Codable, Sendable {
         if let time = unconfirmedCopies.removeValue(forKey: oldKey) { unconfirmedCopies[newKey] = time }
         if unconfirmedCreates.remove(oldKey) != nil { unconfirmedCreates.insert(newKey) }
         if let time = waitingSince.removeValue(forKey: oldKey) { waitingSince[newKey] = time }
-        if copiesToRemake.remove(oldKey) != nil { copiesToRemake.insert(newKey) }
+        if let doubt = copiesInDoubt.removeValue(forKey: oldKey) { copiesInDoubt[newKey] = doubt }
+        if let doubt = remakesApproved.removeValue(forKey: oldKey) { remakesApproved[newKey] = doubt }
     }
 
     /// Drops what is recorded about copies whose pair no longer exists.
     public mutating func dropRecordsOfForgottenPairs() {
-        guard !unconfirmedCopies.isEmpty || !copiesToRemake.isEmpty || !unconfirmedCreates.isEmpty || !waitingSince.isEmpty else { return }
+        guard !unconfirmedCopies.isEmpty || !copiesInDoubt.isEmpty || !remakesApproved.isEmpty || !unconfirmedCreates.isEmpty || !waitingSince.isEmpty else { return }
         let keys = Set(mappings.map(\.originKey))
         unconfirmedCopies = unconfirmedCopies.filter { keys.contains($0.key) }
-        copiesToRemake.formIntersection(keys)
+        copiesInDoubt = copiesInDoubt.filter { keys.contains($0.key) }
+        remakesApproved = remakesApproved.filter { keys.contains($0.key) }
         // The two that say more about an unconfirmed copy go with it.
         unconfirmedCreates = unconfirmedCreates.filter { unconfirmedCopies[$0] != nil }
         waitingSince = waitingSince.filter { unconfirmedCopies[$0.key] != nil }
@@ -312,12 +365,62 @@ public struct SyncState: Codable, Sendable {
         mappings.filter { $0.copySide == side && unconfirmedCopies[$0.originKey] != nil && unconfirmedCreates.contains($0.originKey) }.map(\.copyId).sorted()
     }
 
+    /// The copies on `side` that the user is asked about, by event id.
+    public func copyIdsInDoubt(on side: Side) -> [String] {
+        mappings.filter { $0.copySide == side && copiesInDoubt[$0.originKey] != nil }.map(\.copyId).sorted()
+    }
+
+    /// The copies on `side` that the user told the app to make again, by event id.
+    public func copyIdsToRemake(on side: Side) -> [String] {
+        mappings.filter { $0.copySide == side && remakesApproved[$0.originKey] != nil }.map(\.copyId).sorted()
+    }
+
+    /// True while a look at the account has something of this pair to settle.
+    public var hasWritesToSettle: Bool {
+        earliestUnconfirmedWrite != nil || !copiesInDoubt.isEmpty || !remakesApproved.isEmpty
+    }
+
+    /// Takes the user's answer about the copy of the original `key`. False, and nothing changes, if
+    /// that copy is not in doubt any more.
+    @discardableResult
+    public mutating func answerCopyInDoubt(_ key: String, _ answer: CopyAnswer) -> Bool {
+        guard let doubt = copiesInDoubt.removeValue(forKey: key) else { return false }
+        forgetUnconfirmedCopy(key)
+        if answer == .makeAgain { remakesApproved[key] = doubt }
+        return true
+    }
+
+    /// Takes back the answer to make the copy of the original `key` again, as long as no sync has
+    /// done it. The question is open again. False if there is no such answer.
+    @discardableResult
+    public mutating func withdrawRemake(_ key: String) -> Bool {
+        guard let doubt = remakesApproved.removeValue(forKey: key) else { return false }
+        copiesInDoubt[key] = doubt
+        return true
+    }
+
+    /// Ends the questions about copies of events that were over before `cutoff`, and the answers
+    /// to make such copies again. A sync no longer goes near those pairs, time that has passed
+    /// needs no block at work, and a question nobody can settle would hold new copies back for
+    /// good. An event that began before `cutoff` and still runs is still synced, so what is asked
+    /// or answered about it stays. Returns whether anything was dropped.
+    @discardableResult
+    public mutating func dropCopyDoubts(before cutoff: Date) -> Bool {
+        guard !copiesInDoubt.isEmpty || !remakesApproved.isEmpty else { return false }
+        let past = Set(mappings.filter { $0.originEnded(before: cutoff) }.map(\.originKey))
+        let before = copiesInDoubt.count + remakesApproved.count
+        copiesInDoubt = copiesInDoubt.filter { !past.contains($0.key) }
+        remakesApproved = remakesApproved.filter { !past.contains($0.key) }
+        return copiesInDoubt.count + remakesApproved.count != before
+    }
+
     /// What settling the unconfirmed writes came to.
     public struct Settlement: Equatable, Sendable {
         /// Writes now known to have been sent, copies and others.
         public var confirmed = 0
-        /// Copies newly marked to be made again.
-        public var toRemake = 0
+        /// Copies newly put to the user: they show no id from the server, or a change to them is
+        /// not confirmed.
+        public var inDoubt = 0
         /// Other writes that may not have left this Mac, as the log worded them.
         public var doubtfulWrites: [String] = []
         /// Something else changed that is worth saving: the clock of a waiting copy was started or
@@ -326,7 +429,7 @@ public struct SyncState: Codable, Sendable {
 
         public init() {}
 
-        public var changedSomething: Bool { confirmed > 0 || toRemake > 0 || !doubtfulWrites.isEmpty || noted }
+        public var changedSomething: Bool { confirmed > 0 || inDoubt > 0 || !doubtfulWrites.isEmpty || noted }
     }
 
     /// Goes through the writes that wait for their confirmation; see `ExchangeWatch.delivery`.
@@ -339,12 +442,33 @@ public struct SyncState: Codable, Sendable {
                                            now: Date, doubtAfter: TimeInterval) -> Settlement {
         var result = Settlement()
         let pairs = Dictionary(mappings.map { ($0.originKey, $0) }, uniquingKeysWith: { first, _ in first })
+        // A copy the user is asked about, or told the app to make again, because it showed no id
+        // may show the id after all. Then it has arrived: the question is over, and nothing is
+        // made again. That holds for this kind of doubt only. Where a change to the copy is in
+        // doubt, an id says that the server has the copy, not that it has the change, so only the
+        // user's answer ends that question. A copy in doubt that is gone from the calendar leaves
+        // nothing to ask about. One that is to be made again and is gone is still made again, by
+        // the next sync.
+        for key in Set(copiesInDoubt.keys).union(remakesApproved.keys).sorted() {
+            switch pairs[key].flatMap(standing) {
+            case .onServer?:
+                guard (copiesInDoubt[key] ?? remakesApproved[key]) == .noId else { break }
+                copiesInDoubt.removeValue(forKey: key)
+                remakesApproved.removeValue(forKey: key)
+                // One that still waits for a round is counted when that is settled below.
+                if unconfirmedCopies[key] == nil { result.confirmed += 1 } else { result.noted = true }
+            case .missing?:
+                if copiesInDoubt.removeValue(forKey: key) != nil { result.noted = true }
+            default:
+                break
+            }
+        }
         for (key, time) in unconfirmedCopies.sorted(by: { $0.key < $1.key }) {
             let found = pairs[key].flatMap(standing)
             let kind: ExchangeWatch.Kind = unconfirmedCreates.contains(key) ? .newCopy : .changedCopy
             // Gone from the calendar: there is nothing left to confirm. Whether the user deleted it
             // is for the next sync to deal with, which asks before it does anything. It is not
-            // counted as arrived, and it is never a reason to make the copy again.
+            // counted as arrived, and it is no reason to ask whether it arrived.
             if found == .missing {
                 forgetUnconfirmedCopy(key)
                 result.noted = true
@@ -367,8 +491,27 @@ public struct SyncState: Codable, Sendable {
                 forgetUnconfirmedCopy(key)
                 result.confirmed += 1
             case .doubtful:
+                // Either a copy the app created shows no id from the server after all that time,
+                // which does not say the copy is missing there. Or the app changed the copy and
+                // the change is not confirmed: the account failed just then, or the copy shows no
+                // id, and an id that shows up later would not speak for the change. In both cases
+                // the app does not make the copy again by itself: the user is asked. One the user
+                // has answered already is not asked about a second time.
                 forgetUnconfirmedCopy(key)
-                if copiesToRemake.insert(key).inserted { result.toRemake += 1 }
+                // The record is gone from here on, whatever follows, and that has to be saved.
+                result.noted = true
+                let doubt: CopyDoubt = kind == .newCopy && found == .notYet ? .noId : .change
+                if let approved = remakesApproved[key] {
+                    // The user's word stands. Like a question, it must not be called off by the id
+                    // once a change is in doubt too.
+                    if approved == .noId, doubt == .change { remakesApproved[key] = .change }
+                } else if let asked = copiesInDoubt[key] {
+                    // A question that would end by itself must not, once a change is in doubt too.
+                    if asked == .noId, doubt == .change { copiesInDoubt[key] = .change }
+                } else {
+                    copiesInDoubt[key] = doubt
+                    result.inDoubt += 1
+                }
             case .open:
                 break
             }

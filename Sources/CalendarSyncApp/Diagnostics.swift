@@ -54,9 +54,9 @@ enum Diagnostics {
                 for line in accountLines(look.accounts, label: "after asking") { write(line) }
                 for line in verdictLines(look.reach) { write(line) }
             }
-            write("copies not confirmed as arrived: \(coordinator.unconfirmedCopies), other writes not confirmed: \(coordinator.unconfirmedWrites), copies to make again: \(coordinator.copiesToRemake)")
+            write("copies not confirmed as arrived: \(coordinator.unconfirmedCopies), other writes not confirmed: \(coordinator.unconfirmedWrites), copies waiting for your check: \(coordinator.copyChecks.count), copies to make again: \(coordinator.copiesToRemake)")
         } else {
-            write("calendar access: not granted, and this check does not ask for it. Without it the accounts cannot be read.")
+            write("calendar access: not granted, and this check does not ask for it. Without it the accounts cannot be read. Open CalendarSync once, allow access when macOS asks, and run this check again.")
         }
         // The system log, for comparison. The app does not go by it.
         do {
@@ -170,12 +170,20 @@ enum Diagnostics {
             ]
             report.awaitingCheck = 4
             report.parts = ["Google (name@example.org): 5 created, 28 already on both calendars, 3 skipped, 1 waiting for your check", "Family: 7 created, 3 waiting for your check"]
+            // A copy that Exchange has not confirmed.
+            family.mappings[6].originTitle = "Dentist"
+            family.mappings[6].originTime = .timed(start: day.addingTimeInterval(3 * 86400 + 17 * 3600), end: day.addingTimeInterval(3 * 86400 + 18 * 3600), timeZone: TimeZone.current.identifier)
+            family.mappings[6].originStart = family.mappings[6].originTime!.startInstant
+            family.copiesInDoubt = [family.mappings[6].originKey: .noId]
         }
         var exchange = ExchangeStatus.reached(checkedAt: Date())
         if CommandLine.arguments.contains("--waiting") {
             // A sync that did not start, and two copies written just before the account dropped out.
             exchange = .unreachable(since: Date().addingTimeInterval(-700), checkedAt: Date().addingTimeInterval(-60))
-            family.copiesToRemake = Set(family.mappings.prefix(2).map(\.originKey))
+            family.mappings[5].originTitle = "Choir"
+            family.mappings[5].originTime = .timed(start: Date().addingTimeInterval(4 * 86400), end: Date().addingTimeInterval(4 * 86400 + 5400), timeZone: TimeZone.current.identifier)
+            family.mappings[5].originStart = family.mappings[5].originTime!.startInstant
+            family.remakesApproved = [family.mappings[5].originKey: .noId]
             report = SyncReport(started: Date().addingTimeInterval(-60))
             report.held = true
             report.fatalError = ExchangeGate.holdMessage(for: .failed(Date().addingTimeInterval(-700)))
@@ -327,7 +335,7 @@ enum Diagnostics {
                 case .unreachable(let since, _): write("exchange: not reached, last failure at \(ISO8601.string(since)), a sync would wait")
                 case .unknown(let reason, _): write("exchange: could not tell, \(reason), a sync would wait")
                 }
-                write("exchange: copies not confirmed as sent=\(coordinator.unconfirmedCopies) copies to make again=\(coordinator.copiesToRemake)")
+                write("exchange: copies not confirmed as sent=\(coordinator.unconfirmedCopies) waiting for your check=\(coordinator.copyChecks.count) copies to make again=\(coordinator.copiesToRemake)")
                 write("listed: work=\(r.listedA) others=\(r.listedB)")
                 write("would create=\(r.created) makeAgain=\(r.remade) update=\(r.updated) writeBack=\(r.backPropagated) delete=\(r.deleted) relink=\(r.orphansAdopted) removeOrphans=\(r.orphansDeleted) conflicts=\(r.conflicts) alreadyOnBoth=\(r.alreadyOnBoth) skipped=\(r.skipped) unchanged=\(r.unchanged) waitingForCheck=\(r.awaitingCheck) newlyAsked=\(r.checksAdded)")
                 write("deletions: original deleted=\(config.sync.originDeletionPolicy.rawValue) copy deleted=\(config.sync.copyDeletionPolicy.rawValue)")

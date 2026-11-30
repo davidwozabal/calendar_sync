@@ -449,11 +449,69 @@ struct DeletionCheckRow: View {
     }
 }
 
+/// One copy Exchange has not confirmed: which event, what the app knows, and the two answers.
+struct CopyCheckRow: View {
+    let check: CopyCheck
+    let disabled: Bool
+    let answer: (CopyAnswer) -> Void
+    @State private var confirmingRemake = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(check.shownTitle).fontWeight(.semibold).lineLimit(2)
+                Spacer()
+                Text(check.when()).foregroundStyle(.secondary)
+            }
+            Text(check.explanation).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button(CopyCheck.label(for: .isThere)) { answer(.isThere) }
+                // Making a copy again that is there after all can leave two, so this one asks back.
+                Button(CopyCheck.label(for: .makeAgain)) { confirmingRemake = true }
+                    .confirmationDialog("Make the copy of \"\(check.shownTitle)\" again?", isPresented: $confirmingRemake) {
+                        Button("Make It Again") { answer(.makeAgain) }
+                    } message: {
+                        Text("Only if Outlook does not show it on that day. If it is there after all, Outlook may show it twice afterwards.")
+                    }
+                Spacer()
+            }
+            .disabled(disabled)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+/// A copy the user told the app to make again, until a sync has done so. The answer can be taken back.
+struct CopyRemakeRow: View {
+    let remake: CopyCheck
+    let disabled: Bool
+    let withdraw: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(remake.shownTitle).fontWeight(.semibold).lineLimit(2)
+                Spacer()
+                Text(remake.when()).foregroundStyle(.secondary)
+            }
+            Text("You did not find this copy in Outlook. The next sync deletes it on this Mac and writes it again in \(remake.copyCalendar).")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Don't Make It Again") { withdraw() }
+                Spacer()
+            }
+            .disabled(disabled)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
 struct SyncTab: View {
     @EnvironmentObject private var coordinator: SyncCoordinator
     @State private var previewReport: SyncReport?
     @State private var previewing = false
     @State private var checkError: String?
+    @State private var copyCheckError: String?
     @State private var confirmingAllCopies = false
     @ObservedObject private var notifier = DeletionNotifier.shared
 
@@ -505,6 +563,27 @@ struct SyncTab: View {
                     Text("Deleted events waiting for your check")
                 } footer: {
                     Text("One event of a pair was deleted. The other one stays exactly as it is until you choose. A kept event stays in its calendar and is no longer synced. Everything else keeps syncing meanwhile.")
+                }
+            }
+            if !coordinator.copyChecks.isEmpty || !coordinator.copyRemakes.isEmpty {
+                Section {
+                    ForEach(coordinator.copyChecks) { check in
+                        CopyCheckRow(check: check, disabled: coordinator.isSyncing) { answer in
+                            copyCheckError = coordinator.answer(check, answer)
+                        }
+                    }
+                    ForEach(coordinator.copyRemakes) { remake in
+                        CopyRemakeRow(remake: remake, disabled: coordinator.isSyncing) {
+                            copyCheckError = coordinator.withdraw(remake)
+                        }
+                    }
+                    if let copyCheckError {
+                        Text(copyCheckError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                    }
+                } header: {
+                    Text("Copies Exchange has not confirmed")
+                } footer: {
+                    Text("The app cannot tell whether such a copy has arrived, so it leaves it alone until you answer. It never makes a copy again by itself: if the first one is there after all, there would be two. While two of these questions are open, no new copies go into that calendar.")
                 }
             }
             Section("Schedule") {
@@ -621,12 +700,6 @@ struct SyncTab: View {
             Label("At \(Self.time(checkedAt)) the app could not tell whether macOS reaches Exchange, so nothing is synced: \(reason). The check can be switched off under Advanced.",
                   systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
         }
-        if coordinator.copiesToRemake > 0 {
-            let count = coordinator.copiesToRemake
-            Text(count == 1 ? "1 copy has not reached Exchange and may exist on this Mac only. The next sync that reaches Exchange makes it again."
-                 : "\(count) copies have not reached Exchange and may exist on this Mac only. The next sync that reaches Exchange makes them again.")
-                .font(.caption).foregroundStyle(.orange)
-        }
         if coordinator.unconfirmedCopies > 0 {
             let count = coordinator.unconfirmedCopies
             Text(count == 1 ? "1 copy is not confirmed as arrived at Exchange yet. The app looks again shortly."
@@ -635,9 +708,15 @@ struct SyncTab: View {
         }
         if let report = coordinator.lastReport, !report.dryRun, report.deferred > 0 {
             let count = report.deferred
-            Text(count == 1 ? "1 new copy waits until Exchange has taken the first ones. The next sync goes on with it."
-                 : "\(count) new copies wait until Exchange has taken the first ones. The next sync goes on with them.")
-                .font(.caption).foregroundStyle(.orange)
+            if coordinator.copyChecks.isEmpty {
+                Text(count == 1 ? "1 new copy waits until Exchange has taken the first ones. The next sync goes on with it."
+                     : "\(count) new copies wait until Exchange has taken the first ones. The next sync goes on with them.")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                Text(count == 1 ? "1 new copy waits, because Exchange has not confirmed earlier ones. Answer the questions at the top of this tab."
+                     : "\(count) new copies wait, because Exchange has not confirmed earlier ones. Answer the questions at the top of this tab.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
         }
         ForEach(Array(coordinator.doubtfulWrites.suffix(5).enumerated()), id: \.offset) { _, action in
             Text("May not have reached Exchange: \(action). Compare this event with Outlook.")
@@ -876,7 +955,7 @@ struct AdvancedTab: View {
             } header: {
                 Text("Exchange account")
             } footer: {
-                Text("A copy written while macOS has lost the sign-in of an Exchange account stays on this Mac and is not sent later. So the app syncs only after macOS has come back from Exchange without an error. It lets new copies in a few at a time until one carries the server's id, and makes a copy again that did not arrive. It reads all this from Apple Calendar's own notes, whose names are Apple's. Switch this off only if the check itself stops working, for example after a macOS update.")
+                Text("A copy written while macOS has lost the sign-in of an Exchange account stays on this Mac and is not sent later. So the app syncs only after macOS has come back from Exchange without an error. It lets new copies in a few at a time until one carries the server's id, and asks you about a copy that Exchange does not confirm. It reads all this from Apple Calendar's own notes, whose names are Apple's. Switch this off only if the check itself stops working, for example after a macOS update.")
             }
             Section("Diagnostics") {
                 Picker("Log level", selection: coordinator.binding(\.logLevel)) {

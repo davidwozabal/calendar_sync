@@ -35,6 +35,10 @@ struct MenuContent: View {
                 let count = coordinator.deletionChecks.count
                 Text(count == 1 ? "1 deleted event waits for your check" : "\(count) deleted events wait for your check")
             }
+            if !coordinator.copyChecks.isEmpty {
+                let count = coordinator.copyChecks.count
+                Text(count == 1 ? "1 copy waits for your check" : "\(count) copies wait for your check")
+            }
             if coordinator.copiesToRemake > 0 {
                 let count = coordinator.copiesToRemake
                 Text(count == 1 ? "1 copy will be made again" : "\(count) copies will be made again").font(.caption)
@@ -53,6 +57,13 @@ struct MenuContent: View {
 
         if !coordinator.deletionChecks.isEmpty {
             Button("Check Deleted Events…") {
+                SettingsTab.sync.select()
+                NSApp.activate(ignoringOtherApps: true)
+                openSettings()
+            }
+        }
+        if !coordinator.copyChecks.isEmpty {
+            Button("Check Unconfirmed Copies…") {
                 SettingsTab.sync.select()
                 NSApp.activate(ignoringOtherApps: true)
                 openSettings()

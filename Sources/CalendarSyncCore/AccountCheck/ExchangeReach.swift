@@ -42,13 +42,13 @@ public struct ExchangeLogEntry: Equatable, Sendable {
 
 /// What became of something written into an Exchange calendar.
 public enum ExchangeDelivery: Equatable, Sendable {
-    /// The service reached the server shortly before the write and again after it, and no attempt
-    /// failed in between.
+    /// It is known to have reached the server.
     case sent
-    /// An attempt failed between the last one that worked before the write and now, so what was
-    /// written may exist on this Mac only.
+    /// It cannot be told whether it reached the server: the account failed around the write, or a
+    /// copy shows no id from the server long after. It may exist on this Mac only, or be at the
+    /// server all the same. The app says so and asks. It does not write anything again by itself.
     case doubtful
-    /// The log does not say yet.
+    /// Not known yet. A later look may tell.
     case open
 }
 

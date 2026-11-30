@@ -77,8 +77,10 @@ open /Applications/CalendarSync.app
 ```
 
 `make install` quits the running app first. Every build has a new signature, so macOS asks once more
-for calendar access, and nothing syncs until you allow it. Your settings and the records of what was
-copied stay where they are, in `~/Library/Application Support/CalendarSync/`.
+for calendar access as soon as the app starts, and nothing syncs until you allow it. No window opens
+after that if nothing else is left to set up: the app is running, and opening it again shows its
+window. Your settings and the records of what was copied stay where they are, in
+`~/Library/Application Support/CalendarSync/`.
 
 ### One Mac only
 
@@ -182,7 +184,9 @@ has lost the sign-in of an Exchange account, which happens when the organisation
 again, a copy written into that account's calendar stays on the Mac and is not sent after the sign-in
 is back. The public interface of Apple Calendar gives an app no sign of that. Apple Calendar's own
 notes do: an account records when it last came back from its server and with what error, and an event
-carries the server's id once the server has taken it. The app reads those:
+can carry the server's id. An id proves that the server has the event. A missing id proves nothing:
+Apple Calendar notes it some time after the server took the event, and for some events not for hours.
+The app reads those notes:
 
 - Before a sync it asks macOS to refresh its accounts and waits for the Exchange account to come back
   from its server. If that round ends in an error, or does not come back, the sync does not start.
@@ -195,13 +199,23 @@ carries the server's id once the server has taken it. The app reads those:
   on the Mac only. The others are made by a later sync, once one has arrived.
 - After a sync that wrote into an Exchange calendar the app looks again, a few seconds later and a
   few more times over the next minutes. A new copy counts as arrived when it carries the server's id.
-  Each look also asks macOS to go to the server, which is what gets a waiting copy sent.
-- A copy that still has no id ten minutes after the account was seen at work is deleted and written
-  again by the next sync. That gives one event whether or not the first one had been sent. A copy
-  that is gone from the calendar is never made again this way: the app asks, as for any deleted copy. A change
-  to one of your own events, or a deletion, carries no such sign. It counts as sent when the account
-  has made a round after it. If the account fails before that, the app names the change and asks you
-  to compare it with Outlook.
+  Each look also asks macOS to go to the server, which is when Apple Calendar notes the ids.
+- A copy that still shows no id ten minutes after the account was seen at work may be at the server
+  all the same. The app cannot tell, so it does nothing with that copy and asks you: the question
+  stands at the top of **Settings, Sync** and comes as a notification. Look at that day in Outlook,
+  not in Apple Calendar on the same Mac, which shows the copy either way. **It Is in Outlook** ends
+  the matter. **Not in Outlook, Make It Again** has the next sync delete the copy on the Mac and
+  write a new one, and until that sync has run you can take the answer back. The app never makes a
+  copy again by itself: if the copy is at the server after all, there would be two. A question ends
+  by itself when the id shows up later, or when its event is over and has left the synced days.
+  While two such questions are open, no new copies go into that calendar, and a copy you are asked
+  about never counts as the sign that the account sends.
+- The app asks the same way about a copy it changed when it cannot confirm the change: the account
+  failed just then, or the copy shows no id. An id says that the server has the copy, not that it
+  has the change, so that question ends only with your answer.
+- A change to one of your own events, or a deletion, carries no such sign. It counts as sent when the
+  account has made a round after it. If the account fails before that, the app names the change and
+  asks you to compare it with Outlook.
 
 The check applies to calendars of an Exchange account that are reached through Apple Calendar. It needs
 no administrator. The names of the notes are Apple's and are not part of what Apple documents, so they

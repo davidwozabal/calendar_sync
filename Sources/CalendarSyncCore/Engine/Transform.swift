@@ -103,8 +103,13 @@ public enum Transform {
     }
 
     static func title(for origin: SyncEvent, options: DirectionOptions) -> String {
-        let base = origin.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch options.titleMode {
+        title(forOriginTitled: origin.title, mode: options.titleMode)
+    }
+
+    /// The title of a copy whose original is titled `title`.
+    static func title(forOriginTitled title: String, mode: TitleMode) -> String {
+        let base = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch mode {
         case .verbatim: return base.isEmpty ? "(No title)" : base
         case .fixed(let t): return t
         case .prefix(let p): return p + (base.isEmpty ? "(No title)" : base)
