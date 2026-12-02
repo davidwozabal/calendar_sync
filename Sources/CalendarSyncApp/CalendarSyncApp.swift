@@ -74,6 +74,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let coordinator = AppDelegate.sharedCoordinator
         if Diagnostics.handleLaunchArguments(coordinator: coordinator) { return }
         coordinator.logger.info("CalendarSync started (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"))")
+        // The record of every sync for later study, which holds nothing that names an event.
+        coordinator.journal = SyncJournal(directory: coordinator.paths.supportDirectory)
+        let info = Bundle.main.infoDictionary ?? [:]
+        coordinator.journalStart(version: info["CFBundleShortVersionString"] as? String ?? "dev",
+                                 build: info["CFBundleVersion"] as? String ?? "dev",
+                                 commit: info["CalendarSyncCommit"] as? String)
+        // Gaps between syncs, and a start without a quit before it, as a crash leaves, are explained
+        // by these.
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { AppDelegate.sharedCoordinator.journalApp(.sleep) }
+        }
+        workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { AppDelegate.sharedCoordinator.journalApp(.wake) }
+        }
         DeletionNotifier.shared.start(coordinator: coordinator)
         coordinator.startScheduler()
         // A new build has to be allowed by macOS again, and nothing syncs until it is. The app asks
@@ -84,6 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        guard !Diagnostics.isRequested else { return }
+        AppDelegate.sharedCoordinator.journalApp(.quit)
+    }
+
     /// The app was opened while it is running, from Finder, Spotlight or with `open`. Its only way
     /// in is the menu bar icon, and macOS leaves that out without a word when the bar is full, as
     /// on a Mac with a camera housing in the screen. So opening the app again shows its window.
@@ -91,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !Diagnostics.isRequested else { return false }
         let coordinator = AppDelegate.sharedCoordinator
         coordinator.logger.info("Opened again: showing the Settings window")
+        coordinator.journalApp(.reopened)
         // Without calendar access nothing else works: macOS is asked if it has not been, and the
         // window opens on the tab where access is settled.
         if coordinator.usesAppleCalendar, EventKitStore.access != .granted {

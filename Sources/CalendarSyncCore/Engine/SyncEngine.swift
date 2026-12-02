@@ -48,6 +48,8 @@ public final class SyncEngine: @unchecked Sendable {
     /// After a dry run: the copies it would have created, by the side they would be on. The next
     /// pair's preview takes them into account, as a real run would find them in the calendar.
     public private(set) var plannedCopies: [Side: [SyncEvent]] = [:]
+    /// Where the engine notes what it does, for the sync journal; see `SyncJournal`. Nil for none.
+    public var journal: JournalContext?
 
     /// - Parameters:
     ///   - namespace: nil for the main pair, otherwise the id of the linked calendar.
@@ -122,6 +124,7 @@ public final class SyncEngine: @unchecked Sendable {
         } catch {
             report.fatalError = "Could not list events: \(describe(error))"
             logger.error(report.fatalError!)
+            journal?.write(JournalProblem(.calendar, error: error, step: .list))
             report.finished = Date()
             return report
         }
@@ -180,6 +183,9 @@ public final class SyncEngine: @unchecked Sendable {
     public func removeAllCopies(in window: DateInterval, includingOtherPairs: Bool = false, protecting kept: [Side: Set<String>] = [:]) async -> SyncReport {
         var report = SyncReport(started: now)
         var targets: [(side: Side, id: String, present: Bool)] = []
+        // For the journal: by copy id, the event it goes by and when that starts. A copy goes by its
+        // original's key where a pair knows it, and by its own otherwise.
+        var named: [String: (key: String, time: EventTime?, start: Date?)] = [:]
         for side in Side.allCases {
             let listed: [SyncEvent]
             do {
@@ -188,6 +194,7 @@ public final class SyncEngine: @unchecked Sendable {
                 // Deleting from a partial picture could leave a mess, so nothing happens at all.
                 report.fatalError = "Could not list events: \(describe(error))"
                 logger.error(report.fatalError!)
+                journal?.write(JournalProblem(.calendar, side: side, error: error, step: .list))
                 report.finished = Date()
                 return report
             }
@@ -197,20 +204,30 @@ public final class SyncEngine: @unchecked Sendable {
                 guard let id = e.id, let tag = e.syncTag, tag.originSide != side, includingOtherPairs || tag.namespace == namespace else { continue }
                 if state.isKept(e, on: side, namespace: namespace) || protected.contains(SyncState.keptMark(link: tag.linkKey, namespace: tag.namespace)) { continue }
                 ids.insert(id)
+                named[id] = (Mapping.key(side, id), e.time, e.time.startInstant)
             }
+            for m in state.mappings where m.copySide == side { named[m.copyId] = (m.originKey, m.originTime, m.originStart) }
             ids.subtract(state.keptIds(on: side))
             ids.subtract(protected)
             // A copy that is no longer listed, for example because its calendar was deleted, is not
             // counted as removed.
             let present = Set(listed.compactMap(\.id))
-            targets += ids.map { (side, $0, present.contains($0)) }
+            targets += ids.sorted().map { (side, $0, present.contains($0)) }
         }
         for target in targets {
+            let name = named[target.id]
+            if let journal {
+                var action = JournalAction(.removeCopy, on: target.side, key: name?.key ?? Mapping.key(target.side, target.id), time: name?.time,
+                                           dryRun: false)
+                if name?.time == nil { action.start = name?.start }
+                journal.write(action)
+            }
             do {
                 try await providers[target.side]!.deleteEvent(id: target.id)
                 if target.present { report.deleted += 1 }
             } catch {
-                issue(&report, side: target.side, subject: "copy", "could not delete a copy: \(describe(error))")
+                issue(&report, side: target.side, subject: "copy", "could not delete a copy: \(describe(error))", error: error,
+                      step: .removeCopy, key: name?.key ?? Mapping.key(target.side, target.id), start: name?.start)
             }
         }
         if report.issues.isEmpty {
@@ -230,7 +247,7 @@ public final class SyncEngine: @unchecked Sendable {
     public func resolve(_ decisions: [String: DeletionDecision]) async -> SyncReport {
         var report = SyncReport(started: now)
         guard !options.dryRun else {
-            issue(&report, side: nil, subject: "dry run", "nothing is changed while dry run is switched on")
+            issue(&report, side: nil, subject: "dry run", "nothing is changed while dry run is switched on", place: .previewOnly)
             report.finished = Date()
             return report
         }
@@ -252,6 +269,7 @@ public final class SyncEngine: @unchecked Sendable {
                 switch entry.kind {
                 case .originalGone:
                     if entry.paired, let o = try await originProvider.getEvent(id: entry.originId), !o.isCancelled {
+                        step(.backAgain, on: entry.originSide, entry)
                         note("\"\(entry.title)\" is on \(originProvider.displayName) again; nothing was deleted")
                         close(forgetPair: false)
                         break
@@ -260,11 +278,13 @@ public final class SyncEngine: @unchecked Sendable {
                     case .delete:
                         try await copyProvider.deleteEvent(id: copyId)
                         report.deleted += 1
+                        step(.deletedAsChosen, on: entry.originSide.other, entry)
                         note("Deleted \"\(entry.title)\" on \(copyProvider.displayName), as you chose (its original was deleted)")
                         noteWrite(on: entry.originSide.other, "Delete \"\(entry.title)\" on \(copyProvider.displayName)")
                     case .keep:
                         state.keep(copyId: copyId, link: entry.paired ? SyncTag.linkKey(forOriginId: entry.originId) : entry.originId,
                                    on: entry.originSide.other, start: entry.time.startInstant)
+                        step(.keptAsChosen, on: entry.originSide.other, entry)
                         note("Keeping \"\(entry.title)\" on \(copyProvider.displayName), as you chose; it is no longer synced")
                     }
                     close(forgetPair: true)
@@ -274,6 +294,7 @@ public final class SyncEngine: @unchecked Sendable {
                         break
                     }
                     if try await copyExists(mapping, near: entry.time, on: copyProvider) {
+                        step(.backAgain, on: entry.originSide.other, entry)
                         note("The copy of \"\(entry.title)\" is on \(copyProvider.displayName) again; nothing was deleted")
                         close(forgetPair: false)
                         break
@@ -288,10 +309,12 @@ public final class SyncEngine: @unchecked Sendable {
                     if decision == .delete, !isMeeting {
                         try await originProvider.deleteEvent(id: entry.originId)
                         report.deleted += 1
+                        step(.deletedAsChosen, on: entry.originSide, entry)
                         note("Deleted \"\(entry.title)\" on \(originProvider.displayName), as you chose (its copy was deleted)")
                         noteWrite(on: entry.originSide, "Delete \"\(entry.title)\" on \(originProvider.displayName)")
                     } else {
                         state.ignoredOrigins.insert(Mapping.key(entry.originSide, entry.originId))
+                        step(decision == .delete ? .meetingStays : .keptAsChosen, on: entry.originSide, entry)
                         note(decision == .delete
                             ? "\"\(entry.title)\" on \(originProvider.displayName) is a meeting with other people, so it stays; it is no longer synced"
                             : "Keeping \"\(entry.title)\" on \(originProvider.displayName), as you chose; it is no longer synced")
@@ -300,7 +323,8 @@ public final class SyncEngine: @unchecked Sendable {
                 }
                 save(&report)
             } catch {
-                issue(&report, side: entry.remainingSide, subject: entry.title, "could not carry out your choice: \(describe(error))")
+                issue(&report, side: entry.remainingSide, subject: entry.title, "could not carry out your choice: \(describe(error))", error: error,
+                      step: .answer, key: entry.journalKey, start: entry.time.startInstant)
             }
         }
         report.awaitingCheck = state.pendingDeletions.count
@@ -423,6 +447,7 @@ public final class SyncEngine: @unchecked Sendable {
             case .timed(let start, _, _): when = ISO8601.string(start)
             }
             let action = "Ask before deleting \"\(entry.title)\" @ \(when) on \(calendar) (\(why))"
+            step(.askBeforeDeleting, on: entry.remainingSide, entry, why: why)
             report.actions.append(action)
             logger.info(action)
             if !options.dryRun { save(&report) }
@@ -447,6 +472,8 @@ public final class SyncEngine: @unchecked Sendable {
             state.upsert(updated)
             claimedCopyIds.insert(c.id!)
             logger.debug("Copy of \"\(m.originTitle)\" has a new id; keeping the pair")
+            // The copy goes by its original's key, which stays.
+            step(.newId, on: originSide.other, key: m.originKey, event: c)
         }
 
         // Step 2: an origin may have a new id too. If its copy matches exactly one unpaired
@@ -470,6 +497,7 @@ public final class SyncEngine: @unchecked Sendable {
             updated.originTime = candidate.time
             state.upsert(updated)
             state.moveRecords(from: m.originKey, to: updated.originKey)
+            step(.newId, on: originSide, key: updated.originKey, event: candidate, formerly: m.originKey)
             guard !options.dryRun else { continue }
             do {
                 // Only the tag has to change here; the comparison below handles any other change.
@@ -479,7 +507,8 @@ public final class SyncEngine: @unchecked Sendable {
                 noteCopyWritten(on: originSide.other, originKey: updated.originKey, isNew: false)
                 save(&report)
             } catch {
-                issue(&report, side: originSide.other, subject: candidate.title, "could not update the copy's tag: \(describe(error))")
+                issue(&report, side: originSide.other, subject: candidate.title, "could not update the copy's tag: \(describe(error))", error: error,
+                      step: .newTag, key: updated.originKey, start: candidate.time.startInstant)
             }
         }
 
@@ -499,7 +528,8 @@ public final class SyncEngine: @unchecked Sendable {
            Double(missing.count) >= options.massDeletionFraction * Double(inWindow.count) {
             deletionsSuspended = true
             issue(&report, side: originSide, subject: "safety",
-                  "\(missing.count) of \(inWindow.count) synced events disappeared from \(originProvider.displayName) at once; refusing to delete their copies. If this is intended, enable 'Allow mass deletion' once and sync again.")
+                  "\(missing.count) of \(inWindow.count) synced events disappeared from \(originProvider.displayName) at once; refusing to delete their copies. If this is intended, enable 'Allow mass deletion' once and sync again.",
+                  place: .deletedOriginalsStop, count: missing.count, of: inWindow.count)
         }
 
         // Same idea for write-backs: many copies that look edited at once are probably not the user's
@@ -518,7 +548,8 @@ public final class SyncEngine: @unchecked Sendable {
             if edited > limit {
                 writeBacksSuspended = true
                 issue(&report, side: originSide, subject: "safety",
-                      "\(edited) copies on \(copyProvider.displayName) look edited at once, which is unusually many, so automatic sync did not write them back to \(originProvider.displayName). If you did not make those edits, another tool or a server may be changing them. Otherwise check the preview in Settings and press Sync Now.")
+                      "\(edited) copies on \(copyProvider.displayName) look edited at once, which is unusually many, so automatic sync did not write them back to \(originProvider.displayName). If you did not make those edits, another tool or a server may be changing them. Otherwise check the preview in Settings and press Sync Now.",
+                      place: .writeBackLimit, count: edited, of: limit)
             }
         }
 
@@ -555,7 +586,8 @@ public final class SyncEngine: @unchecked Sendable {
                             }
                         }
                     } catch {
-                        issue(&report, side: originSide, subject: m.originTitle, "could not verify deletion: \(describe(error))")
+                        issue(&report, side: originSide, subject: m.originTitle, "could not verify deletion: \(describe(error))", error: error,
+                              step: .lookUp, key: m.originKey, start: m.originStart)
                         stillOpen(.originalGone, m)
                         continue
                     }
@@ -573,7 +605,8 @@ public final class SyncEngine: @unchecked Sendable {
                         do {
                             remaining = try await copyProvider.getEvent(id: m.copyId)
                         } catch {
-                            issue(&report, side: originSide.other, subject: m.originTitle, "could not look up the copy: \(describe(error))")
+                            issue(&report, side: originSide.other, subject: m.originTitle, "could not look up the copy: \(describe(error))", error: error,
+                                  step: .lookUp, key: m.originKey, start: m.originStart)
                             stillOpen(.originalGone, m)
                             continue
                         }
@@ -606,7 +639,8 @@ public final class SyncEngine: @unchecked Sendable {
                 do {
                     copy = try await copyProvider.getEvent(id: m.copyId)
                 } catch {
-                    issue(&report, side: originSide.other, subject: o.title, "could not look up the copy: \(describe(error))")
+                    issue(&report, side: originSide.other, subject: o.title, "could not look up the copy: \(describe(error))", error: error,
+                          step: .lookUp, key: m.originKey, start: o.time.startInstant)
                     stillOpen(.copyGone, m)
                     continue
                 }
@@ -628,6 +662,7 @@ public final class SyncEngine: @unchecked Sendable {
                         state.remove(originSide: originSide, originId: o.id!)
                         save(&report)
                     }
+                    step(.stopSyncing, on: originSide, key: o.id.map { Mapping.key(originSide, $0) }, event: o, why: "its copy was deleted")
                     report.actions.append("Stop syncing \(o.summaryLine) (its copy was deleted)")
                 }
                 switch options.copyDeletionPolicy {
@@ -695,7 +730,8 @@ public final class SyncEngine: @unchecked Sendable {
                     origins.removeValue(forKey: oldId)
                 }
             } else if !copyChanged || hardDiff.isEmpty {
-                await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "origin changed")
+                await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, changed: copyDiff,
+                                 report: &report, note: "origin changed")
             } else {
                 report.conflicts += 1
                 let copyWins: Bool
@@ -713,7 +749,8 @@ public final class SyncEngine: @unchecked Sendable {
                         origins.removeValue(forKey: oldId)
                     }
                 } else {
-                    await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "conflict, origin wins")
+                    await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, changed: copyDiff,
+                                     report: &report, note: "conflict, origin wins")
                 }
             }
         }
@@ -749,6 +786,7 @@ public final class SyncEngine: @unchecked Sendable {
 
             func link(_ keep: SyncEvent, forceWrite: Bool) async {
                 logger.info("Re-linking existing copy of \(o.summaryLine)")
+                step(.relink, on: originSide.other, key: Mapping.key(originSide, id), event: o)
                 report.orphansAdopted += 1
                 if !forceWrite, Transform.differingFields(actual: keep, expected: expected).intersection(managed).isEmpty {
                     if !options.dryRun {
@@ -759,7 +797,9 @@ public final class SyncEngine: @unchecked Sendable {
                         save(&report)
                     }
                 } else {
-                    await updateCopy(copyProvider, copyId: keep.id!, origin: o, expected: expected, originSide: originSide, fields: managed, report: &report, note: "re-linked and refreshed")
+                    await updateCopy(copyProvider, copyId: keep.id!, origin: o, expected: expected, originSide: originSide, fields: managed,
+                                     changed: Transform.differingFields(actual: keep, expected: expected).intersection(managed),
+                                     report: &report, note: "re-linked and refreshed")
                 }
             }
 
@@ -807,6 +847,7 @@ public final class SyncEngine: @unchecked Sendable {
             }
             if let match {
                 logger.info("Leaving \(o.summaryLine) alone: \(match.reason)")
+                step(.leaveAlone, on: originSide, key: o.id.map { Mapping.key(originSide, $0) }, event: o, why: match.reason)
                 report.actions.append("Leave alone \(o.summaryLine) on \(originProvider.displayName): \(match.reason)")
                 report.alreadyOnBoth += 1
                 report.alreadyThereReasons[match.reason, default: 0] += 1
@@ -822,7 +863,8 @@ public final class SyncEngine: @unchecked Sendable {
 
         if let limit = options.createLimit, pendingCreates.count > limit {
             issue(&report, side: originSide.other, subject: "safety",
-                  "\(pendingCreates.count) new events would be copied to \(copyProvider.displayName) at once, which is unusually many, so automatic sync did not copy them. If another sync tool is running, stop it first. Otherwise check the preview in Settings and press Sync Now.")
+                  "\(pendingCreates.count) new events would be copied to \(copyProvider.displayName) at once, which is unusually many, so automatic sync did not copy them. If another sync tool is running, stop it first. Otherwise check the preview in Settings and press Sync Now.",
+                  place: .createLimit, count: pendingCreates.count, of: limit)
         } else {
             for pending in pendingCreates {
                 await createCopy(copyProvider, origin: pending.origin, expected: pending.expected, originSide: originSide, report: &report, note: nil)
@@ -838,7 +880,8 @@ public final class SyncEngine: @unchecked Sendable {
             if !options.allowMassDeletion, strays.count >= options.massDeletionMinimumCount,
                Double(strays.count) >= options.massDeletionFraction * Double(copies.count) {
                 issue(&report, side: originSide.other, subject: "safety",
-                      "\(strays.count) of \(copies.count) copies on \(copyProvider.displayName) have no known original; refusing to delete them. If this is intended, enable 'Allow mass deletion' once and sync again.")
+                      "\(strays.count) of \(copies.count) copies on \(copyProvider.displayName) have no known original; refusing to delete them. If this is intended, enable 'Allow mass deletion' once and sync again.",
+                      place: .strayCopiesStop, count: strays.count, of: copies.count)
                 for entry in state.pendingDeletions where !entry.paired && entry.originSide == originSide { open.insert(entry.id) }
             } else {
                 for stray in strays {
@@ -851,6 +894,7 @@ public final class SyncEngine: @unchecked Sendable {
                     }
                     let reason = duplicate ? "duplicate copy" : "orphaned copy (origin no longer exists)"
                     logger.info("Removing \(reason) \(stray.event.summaryLine) on \(copyProvider.displayName)")
+                    step(.deleteStray, on: originSide.other, key: stray.event.id.map { Mapping.key(originSide.other, $0) }, event: stray.event, why: reason)
                     report.actions.append("Delete \(reason) \(stray.event.summaryLine) on \(copyProvider.displayName)")
                     if options.dryRun { report.orphansDeleted += 1; continue }
                     do {
@@ -859,7 +903,8 @@ public final class SyncEngine: @unchecked Sendable {
                         noteWrite(on: originSide.other, "Delete \(reason) \(stray.event.summaryLine) on \(copyProvider.displayName)")
                         if watched.contains(originSide.other) { save(&report) }
                     } catch {
-                        issue(&report, side: originSide.other, subject: stray.event.title, "could not delete orphan: \(describe(error))")
+                        issue(&report, side: originSide.other, subject: stray.event.title, "could not delete orphan: \(describe(error))", error: error,
+                              step: .deleteStray, key: stray.event.id.map { Mapping.key(originSide.other, $0) }, start: stray.event.time.startInstant)
                     }
                 }
             }
@@ -873,9 +918,14 @@ public final class SyncEngine: @unchecked Sendable {
     // MARK: - Write operations
 
     private func createCopy(_ provider: CalendarProvider, origin o: SyncEvent, expected: SyncEvent, originSide: Side, report: inout SyncReport, note: String?) async {
-        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else { return }
+        let key = o.id.map { Mapping.key(originSide, $0) }
+        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else {
+            step(.holdBack, on: originSide.other, key: key, event: o)
+            return
+        }
         let details = [note, "from \(providers[originSide]!.displayName)"].compactMap { $0 }
         let action = "Create copy of \(o.summaryLine) on \(provider.displayName) (\(details.joined(separator: ", ")))"
+        step(.create, on: originSide.other, key: key, event: o, why: note ?? "new")
         report.actions.append(action)
         logger.info(action)
         if options.dryRun {
@@ -895,12 +945,18 @@ public final class SyncEngine: @unchecked Sendable {
             report.created += 1
             save(&report)
         } catch {
-            issue(&report, side: originSide.other, subject: o.title, "could not create copy: \(describe(error))")
+            issue(&report, side: originSide.other, subject: o.title, "could not create copy: \(describe(error))", error: error,
+                  step: .create, key: key, start: o.time.startInstant)
         }
     }
 
-    private func updateCopy(_ provider: CalendarProvider, copyId: String, origin o: SyncEvent, expected: SyncEvent, originSide: Side, fields: Set<CopyField>, drift: Int? = nil, report: inout SyncReport, note: String) async {
+    /// Writes `fields` of the copy. `changed` are those that differ, for the journal, and `why`
+    /// says there why, where the note for the log names more than the journal may.
+    private func updateCopy(_ provider: CalendarProvider, copyId: String, origin o: SyncEvent, expected: SyncEvent, originSide: Side, fields: Set<CopyField>,
+                            changed: Set<CopyField>, drift: Int? = nil, report: inout SyncReport, note: String, why: String? = nil) async {
         let action = "Update copy of \(o.summaryLine) on \(provider.displayName) (\(note))"
+        let key = o.id.map { Mapping.key(originSide, $0) }
+        step(.update, on: originSide.other, key: key, event: o, fields: changed.map(\.rawValue), why: why ?? note)
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.updated += 1; return }
@@ -917,7 +973,8 @@ public final class SyncEngine: @unchecked Sendable {
             if case ProviderError.notFound = error {
                 logger.warning("Copy of \(o.summaryLine) vanished while updating; it will be handled on the next run")
             }
-            issue(&report, side: originSide.other, subject: o.title, "could not update copy: \(describe(error))")
+            issue(&report, side: originSide.other, subject: o.title, "could not update copy: \(describe(error))", error: error,
+                  step: .update, key: key, start: o.time.startInstant)
         }
     }
 
@@ -945,13 +1002,17 @@ public final class SyncEngine: @unchecked Sendable {
                 report.unchanged += 1
                 return nil
             }
-            let reason = isMeeting ? "the original is a meeting" : "\(diff.map(\.rawValue).sorted().joined(separator: ", ")) not mirrored"
-            await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, drift: drift, report: &report, note: "reverting edit on copy: \(reason)")
+            // For the log only; the journal has the fields and its own words.
+            let detail = isMeeting ? "the original is a meeting" : "\(diff.map(\.rawValue).sorted().joined(separator: ", ")) not mirrored"
+            await updateCopy(copyProvider, copyId: c.id!, origin: o, expected: expected, originSide: originSide, fields: managed, changed: diff,
+                             drift: drift, report: &report, note: "reverting edit on copy: \(detail)",
+                             why: isMeeting ? "reverting edit on copy, the original is a meeting" : "reverting edit on copy")
             return nil
         }
 
         let fields = apply.map(\.rawValue).sorted().joined(separator: ", ")
         let action = "Write \(fields) of \(c.summaryLine) back to \(originProvider.displayName) (\(note))"
+        step(.writeBack, on: originSide, key: m.originKey, event: o, fields: apply.map(\.rawValue), why: note)
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.backPropagated += 1; return nil }
@@ -961,13 +1022,17 @@ public final class SyncEngine: @unchecked Sendable {
             report.backPropagated += 1
             noteWrite(on: originSide, action)
             let originIdChanged = storedOrigin.id != nil && storedOrigin.id != o.id
+            let newKey = Mapping.key(originSide, storedOrigin.id ?? o.id!)
+            if originIdChanged { step(.newId, on: originSide, key: newKey, event: storedOrigin, formerly: m.originKey) }
             // Fields that were edited on the copy but cannot flow back are reverted on the copy.
             let tag = SyncTag(originSide: originSide, originId: storedOrigin.id ?? o.id!, originSeriesId: storedOrigin.seriesMasterId, namespace: namespace)
             let expected2 = copyProvider.storedForm(of: Transform.makeCopy(of: storedOrigin, options: dir, tag: tag))
             var storedCopy = c
             var copyWritten = false
-            if !Transform.differingFields(actual: c, expected: expected2).intersection(managed).isEmpty {
+            let rest = Transform.differingFields(actual: c, expected: expected2).intersection(managed)
+            if !rest.isEmpty {
                 logger.info("Reverting non-mirrored edits on copy \(c.summaryLine)")
+                step(.update, on: originSide.other, key: newKey, event: storedOrigin, fields: rest.map(\.rawValue), why: "reverting edit on copy")
                 storedCopy = try await copyProvider.updateEvent(id: c.id!, with: expected2, fields: managed)
                 report.updated += 1
                 copyWritten = true
@@ -990,13 +1055,15 @@ public final class SyncEngine: @unchecked Sendable {
         } catch {
             // The original may have been written before the failure. Its record must not be lost.
             if watched.contains(originSide) { save(&report) }
-            issue(&report, side: originSide, subject: o.title, "could not write edit back: \(describe(error))")
+            issue(&report, side: originSide, subject: o.title, "could not write edit back: \(describe(error))", error: error,
+                  step: .writeBack, key: m.originKey, start: o.time.startInstant)
             return nil
         }
     }
 
     private func deleteCopy(_ provider: CalendarProvider, copyId: String, title: String, reason: String, mapping: Mapping, report: inout SyncReport) async {
         let action = "Delete copy of \"\(title)\" on \(provider.displayName) (\(reason))"
+        step(.deleteCopy, on: mapping.copySide, mapping, why: reason)
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.deleted += 1; return }
@@ -1006,12 +1073,14 @@ public final class SyncEngine: @unchecked Sendable {
             noteWrite(on: mapping.copySide, action)
             remove(mapping: mapping, report: &report)
         } catch {
-            issue(&report, side: mapping.copySide, subject: title, "could not delete copy: \(describe(error))")
+            issue(&report, side: mapping.copySide, subject: title, "could not delete copy: \(describe(error))", error: error,
+                  step: .deleteCopy, key: mapping.originKey, start: mapping.originStart)
         }
     }
 
     private func deleteOrigin(_ provider: CalendarProvider, origin o: SyncEvent, mapping: Mapping, report: inout SyncReport) async {
         let action = "Delete \(o.summaryLine) on \(provider.displayName) (its copy was deleted)"
+        step(.deleteOriginal, on: mapping.originSide, key: mapping.originKey, event: o, why: "its copy was deleted")
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.deleted += 1; return }
@@ -1021,7 +1090,8 @@ public final class SyncEngine: @unchecked Sendable {
             noteWrite(on: mapping.originSide, action)
             remove(mapping: mapping, report: &report)
         } catch {
-            issue(&report, side: mapping.originSide, subject: o.title, "could not delete origin: \(describe(error))")
+            issue(&report, side: mapping.originSide, subject: o.title, "could not delete origin: \(describe(error))", error: error,
+                  step: .deleteOriginal, key: mapping.originKey, start: o.time.startInstant)
         }
     }
 
@@ -1097,8 +1167,12 @@ public final class SyncEngine: @unchecked Sendable {
     /// such a copy here may leave the one on the server where it is, next to the new one.
     private func remakeCopy(_ provider: CalendarProvider, mapping m: Mapping, origin o: SyncEvent, copy c: SyncEvent?, expected: SyncEvent, originSide: Side, report: inout SyncReport) async {
         // The new one is a new copy like any other, so the earlier one stays until it may be made.
-        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else { return }
+        guard await mayCreate(on: originSide.other, provider: provider, report: &report) else {
+            step(.holdBack, on: originSide.other, key: m.originKey, event: o)
+            return
+        }
         let action = "Make copy of \(o.summaryLine) again on \(provider.displayName) (you did not find the earlier one in Outlook)"
+        step(.makeAgain, on: originSide.other, key: m.originKey, event: o, why: "you did not find the earlier one in Outlook")
         report.actions.append(action)
         logger.info(action)
         if options.dryRun { report.remade += 1; return }
@@ -1130,7 +1204,8 @@ public final class SyncEngine: @unchecked Sendable {
             report.remade += 1
             save(&report)
         } catch {
-            issue(&report, side: originSide.other, subject: o.title, "could not make the copy again: \(describe(error))")
+            issue(&report, side: originSide.other, subject: o.title, "could not make the copy again: \(describe(error))", error: error,
+                  step: .makeAgain, key: m.originKey, start: o.time.startInstant)
         }
     }
 
@@ -1146,13 +1221,45 @@ public final class SyncEngine: @unchecked Sendable {
         do {
             try persist(state)
         } catch {
-            issue(&report, side: nil, subject: "state", "could not save state: \(describe(error))")
+            issue(&report, side: nil, subject: "state", "could not save state: \(describe(error))", error: error, place: .saveState)
         }
     }
 
-    private func issue(_ report: inout SyncReport, side: Side?, subject: String, _ message: String) {
+    /// Notes a failure, or a safety stop, in the report, the log and the journal. For the journal,
+    /// `step` says what was being done, `key` and `start` to which event, and `count` and `total`
+    /// how much a stop held back, out of how many or the limit.
+    private func issue(_ report: inout SyncReport, side: Side?, subject: String, _ message: String, error: Error? = nil,
+                       place: JournalProblem.Place = .calendar, step: JournalProblem.Step? = nil, key: String? = nil,
+                       start: Date? = nil, count: Int? = nil, of total: Int? = nil) {
         logger.error("\(subject): \(message)")
         report.issues.append(SyncIssue(side: side, subject: subject, message: message))
+        journal?.write(JournalProblem(place, side: side, error: error, step: step, key: key, start: start, count: count, of: total))
+    }
+
+    /// Notes for the journal what is done to an event; see `SyncJournal`. A copy held back is noted
+    /// once in a start of the app, not at every sync that finds it waiting.
+    private func step(_ kind: JournalAction.Kind, on side: Side, key: String?, event e: SyncEvent, fields: [String]? = nil, why: String? = nil,
+                      formerly: String? = nil) {
+        guard let journal else { return }
+        if kind == .holdBack, let key, !journal.firstTime("holdBack \(key)") { return }
+        var action = JournalAction(kind, on: side, key: key, time: e.time, repeats: e.seriesMasterId != nil,
+                                   meeting: !e.attendees.isEmpty || !e.isOrganizer, fields: fields, why: why, dryRun: options.dryRun)
+        action.formerly = formerly.map(JournalCode.init)
+        journal.write(action)
+    }
+
+    /// The same for a deletion the user is asked about, or has answered.
+    private func step(_ kind: JournalAction.Kind, on side: Side, _ entry: PendingDeletion, why: String? = nil) {
+        guard let journal else { return }
+        journal.write(JournalAction(kind, on: side, key: entry.journalKey, time: entry.time, repeats: entry.repeats, why: why, dryRun: options.dryRun))
+    }
+
+    /// The same for the copy of a pair, of which only the record is at hand.
+    private func step(_ kind: JournalAction.Kind, on side: Side, _ m: Mapping, why: String? = nil) {
+        guard let journal else { return }
+        var action = JournalAction(kind, on: side, key: m.originKey, time: m.originTime, why: why, dryRun: options.dryRun)
+        if m.originTime == nil { action.start = m.originStart }
+        journal.write(action)
     }
 
     private func describe(_ error: Error) -> String {

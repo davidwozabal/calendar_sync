@@ -247,8 +247,41 @@ macOS offers it as a plain value. If it cannot tell, it waits and says why, and 
 switched off under **Settings, Advanced**.
 
 Files: `~/Library/Application Support/CalendarSync/` holds `config.json`, `state.json` (the pair
-table) and `calendarsync.log`. OAuth tokens for direct connections are stored in the login keychain.
-To try a new build on a copy of these files, start it with `CALENDARSYNC_HOME` set to the copy's folder.
+table), `calendarsync.log` and `sync-journal.jsonl`. OAuth tokens for direct connections are stored in
+the login keychain. To try a new build on a copy of these files, start it with `CALENDARSYNC_HOME` set
+to the copy's folder.
+
+**The sync journal.** The log is written for people and names events by their titles. Alongside it the
+app keeps `sync-journal.jsonl`, a record of every sync meant to be studied later, one JSON object per
+line. It holds no titles, notes, places, people, e-mail addresses or calendar names, so it can be
+passed on as it is: an event goes by its times and a short code, the same code in every line about it,
+and a calendar by `work`, `other` or a code. The codes are made with a secret kept in `journal-key` in
+the same folder, so nobody who has only the journal can tell which event or calendar a code stands
+for, not even by trying names. Never pass that file on. Each line has `t` (the time in UTC), `s`
+(which start of the app wrote it) and `type`:
+
+| `type` | One line for |
+|---|---|
+| `start`, `settings` | the start of the app, with its version, commit and settings; a change of settings |
+| `app` | the app quit, the Mac went to sleep or woke, or the app was opened again |
+| `sync`, `pair` | a sync, preview, removal of all copies or of one linked calendar's copies, with its counts; the same for each pair in it |
+| `skip` | a sync asked for that did not run, and why |
+| `action` | what a sync did to one event, or what a preview would do, written before the calendar is |
+| `look` | a look at whether macOS reaches Exchange, with what Apple Calendar notes about the account |
+| `copy` | a copy in an Exchange calendar that stopped waiting for the server, or a question about it that ended, and how |
+| `wait` | a wait of the create gate for a new copy to reach the server |
+| `answer` | your answer to a question about a deletion or a copy, in the window or a notification, and what came of it |
+| `notice` | what macOS allows for notifications, what came of them, and your clicks on them |
+| `problem` | something that failed, with the step, the event and the system's error code, or a safety stop with how much it held back |
+
+A sync that finds nothing to do adds about 1.5 KB, so syncing every ten minutes comes to some 7 MB a
+month. At 100 MB the file becomes `sync-journal-old.jsonl`, replacing an older one, and a new file
+starts. A start of the app that only writes a report keeps no journal. To send the journal, zip the
+`.jsonl` files only:
+
+```bash
+cd ~/Library/Application\ Support/CalendarSync && zip -q ~/Desktop/sync-journal.zip sync-journal*.jsonl
+```
 
 ## Command line
 

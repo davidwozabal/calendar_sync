@@ -128,6 +128,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
         // a question was not seen.
         if read != allowance {
             coordinator.logger.info(read.logLine)
+            coordinator.journalNotice(JournalNotice(.allowance, allowance: read))
             // What a test found may not hold any more.
             if allowance != nil { testResult = nil }
             allowance = read
@@ -148,10 +149,12 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private func askOnce(again: Bool = false) {
         guard let center, again || !hasAsked else { return }
         hasAsked = true
+        coordinator?.journalNotice(JournalNotice(.askedMacOS))
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, error in
             let refusal = error?.localizedDescription
             Task { @MainActor in
                 if let refusal {
+                    self?.coordinator?.journalNotice(JournalNotice(.refused, about: "permission", error: error))
                     self?.coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take the request to show them: \(refusal). Deleted events still wait under Settings, Sync.")
                 }
                 await self?.refreshPermission()
@@ -240,19 +243,57 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private func noteHanded(_ count: Int, _ one: String, _ many: String) {
         guard count > 0 else { return }
         coordinator?.logger.info(NoticeAllowance.logPrefix + (count == 1 ? "1 \(one)" : "\(count) \(many)") + " handed to macOS")
+        coordinator?.journalNotice(JournalNotice(.handed, about: Self.about(one), count: count))
     }
 
     /// For a notification whose refusal changes nothing else: notes it in the log.
     private func refused(_ what: String) -> @Sendable (Error?) -> Void {
         { [weak self] error in
-            guard let text = error?.localizedDescription else { return }
-            Task { @MainActor in self?.coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take \(what): \(text)") }
+            guard let error else { return }
+            let text = error.localizedDescription
+            Task { @MainActor in
+                self?.coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take \(what): \(text)")
+                self?.coordinator?.journalNotice(JournalNotice(.refused, about: Self.about(what), error: error))
+            }
         }
     }
 
     private func noteWithdrawn(_ count: Int, _ what: String) {
         guard count > 0 else { return }
         coordinator?.logger.info(NoticeAllowance.logPrefix + "\(count) about \(what) taken away again")
+        coordinator?.journalNotice(JournalNotice(.withdrawn, about: Self.about(what), count: count))
+    }
+
+    /// What a notification is about, by its id, in the words of the sync journal. A question about
+    /// a deletion goes by the id of its question, which has no prefix of its own.
+    private nonisolated static func about(ofId id: String) -> String {
+        if id.hasPrefix(NoticeId.failurePrefix) { return "failure" }
+        if id.hasPrefix(NoticeId.doubtfulPrefix) { return "doubtful" }
+        if id.hasPrefix(NoticeId.copyPrefix) { return "copy" }
+        if id.hasPrefix(NoticeId.testPrefix) { return "test" }
+        if id == NoticeId.exchange { return "exchange" }
+        return "deletion"
+    }
+
+    /// The button the user clicked, in the words of the sync journal.
+    private nonisolated static func clickWord(_ action: String) -> String {
+        switch action {
+        case UNNotificationDefaultActionIdentifier: return "open"
+        case UNNotificationDismissActionIdentifier: return "dismiss"
+        case deleteAction: return "delete"
+        case keepAction: return "keep"
+        default: return "other"
+        }
+    }
+
+    /// What notifications are about, in the words of the sync journal; see `JournalNotice`.
+    private static func about(_ what: String) -> String {
+        if what.contains("answer was not carried out") { return "failure" }
+        if what.contains("deleted event") { return "deletion" }
+        if what.contains("waits for Exchange") { return "exchange" }
+        if what.contains("change") { return "doubtful" }
+        if what.contains("cop") { return "copy" }
+        return "other"
     }
 
     // MARK: - A test
@@ -271,6 +312,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
             // Not a second time where reading the permission has put macOS's question just now.
             if allowance.permission == .notAsked, askedBefore || !hasAsked { askOnce(again: true) }
             testResult = allowance.testResult(refusal: nil, listed: false)
+            coordinator.journalNotice(JournalNotice(.test, about: "test", count: 0, allowance: allowance))
             coordinator.logger.info(NoticeAllowance.logPrefix + "a test was asked for and none shown, because macOS "
                                     + (allowance.permission == .denied ? "does not allow them" : "has no answer yet to its question"))
             return
@@ -280,6 +322,9 @@ final class DeletionNotifier: NSObject, ObservableObject {
         try? await Task.sleep(nanoseconds: 2_000_000_000)
         let listed = await Self.deliveredIds(of: center).contains(id)
         testResult = allowance.testResult(refusal: refusal, listed: listed)
+        var notice = JournalNotice(refusal == nil ? .test : .refused, about: "test", count: refusal == nil ? 1 : 0, allowance: allowance)
+        notice.listed = refusal == nil ? listed : nil
+        coordinator.journalNotice(notice)
         let line = NoticeAllowance.logPrefix + "a test was handed to macOS, "
             + (refusal.map { "which did not take it: \($0)" } ?? "and it is \(listed ? "listed" : "not listed") in Notification Center two seconds later")
         if refusal == nil { coordinator.logger.info(line) } else { coordinator.logger.warning(line) }
@@ -391,6 +436,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
         board.forget(id)
         // Every time: the log is where a notification nobody saw is looked for.
         coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take a question about a deleted event: \(text). The question is under Settings, Sync.")
+        coordinator?.journalNotice(JournalNotice(.refused, about: "deletion"))
     }
 
     // MARK: - The Exchange account
@@ -488,6 +534,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private func copyPostFailed(_ id: String, _ text: String) {
         copyNoticesShown.remove(id)
         coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take a question about a copy: \(text). The question is under Settings, Sync.")
+        coordinator?.journalNotice(JournalNotice(.refused, about: "copy"))
     }
 
     // MARK: - Answers
@@ -517,16 +564,18 @@ final class DeletionNotifier: NSObject, ObservableObject {
             // The question as it stands now. A sync may have ended or changed it meanwhile.
             guard let check = coordinator.deletionChecks.first(where: { $0.id == id }) else {
                 coordinator.logger.info("An answer came from a notification whose question is no longer open. Nothing was changed.")
+                coordinator.journalNotificationAnswer(nil, decision, result: .notOpen)
                 return
             }
             guard DeletionNotice.answer(stampedWith: stamp, appliesTo: check) else {
                 coordinator.logger.info("\"\(check.entry.title)\" has changed since its notification was shown, so the answer given there was not carried out. The question is under Settings, Sync.")
+                coordinator.journalNotificationAnswer(check, decision, result: .changed)
                 await showSyncTab()
                 return
             }
             if !coordinator.isSyncing {
                 coordinator.logger.info("Answered in a notification: \(check.label(for: decision)) for \"\(check.entry.title)\"")
-                guard let problem = await coordinator.decide(check, decision) else { return }
+                guard let problem = await coordinator.decide(check, decision, from: .notification) else { return }
                 if problem != SyncCoordinator.busyMessage {
                     report(problem, for: check)
                     return
@@ -536,6 +585,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
             // The answer waits for it rather than getting lost.
             waited += 1
             guard waited < Self.patience else {
+                coordinator.journalNotificationAnswer(check, decision, result: .refused)
                 report("A sync was still running after \(Self.patience / 60) minutes.", for: check)
                 return
             }
@@ -584,6 +634,7 @@ extension DeletionNotifier: UNUserNotificationCenterDelegate {
         let action = response.actionIdentifier
         let stamp = request.content.userInfo[Self.stampKey] as? String
         Task { @MainActor in
+            self.coordinator?.journalNotice(JournalNotice(.clicked, about: Self.about(ofId: id), action: Self.clickWord(action)))
             // A click on the note that an answer failed opens the tab; it is not a question itself.
             // The same goes for the notes about the Exchange account.
             if id.hasPrefix(NoticeId.failurePrefix) || id == NoticeId.exchange || id.hasPrefix(NoticeId.doubtfulPrefix) || id.hasPrefix(NoticeId.copyPrefix)

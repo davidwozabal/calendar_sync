@@ -30,6 +30,9 @@ cp "$BIN_DIR/CalendarSyncApp" "$APP/Contents/MacOS/CalendarSync"
 cp "$BIN_DIR/calsync" "$APP/Contents/MacOS/calsync"
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 sed -e "s/__VERSION__/${VERSION}/" -e "s/__BUILD__/${BUILD_NUMBER}/" scripts/Info.plist > "$APP/Contents/Info.plist"
+# The commit it was built from, for the sync journal.
+COMMIT="$(git describe --always --dirty 2>/dev/null || echo unknown)"
+/usr/libexec/PlistBuddy -c "Add :CalendarSyncCommit string ${COMMIT}" "$APP/Contents/Info.plist" >/dev/null
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
 
 echo "▸ Signing…"

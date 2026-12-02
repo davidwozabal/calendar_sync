@@ -106,6 +106,15 @@ public final class SyncCoordinator: ObservableObject {
     /// note nothing; see `noteOutOfReach`. What it sees of the account is not kept either, so only
     /// the looks of the app proper count for `SyncState.ownProofOnly`.
     public var observesOnly = false
+    /// The record of every sync for later study; see `SyncJournal`. The app sets it; nil keeps none.
+    /// A start that only reports keeps none either; see `observesOnly`.
+    public var journal: SyncJournal?
+    /// The syncs of this start of the app, counted for the journal.
+    private var journalRuns = 0
+    /// The sync under way, for the journal's lines that belong to it.
+    private var currentRun: Int?
+    /// The settings as the journal last noted them.
+    private var journalSettings: JournalSettings?
 
     private let tokenStorage: TokenStorage
     private var microsoftSession: OAuthSession?
@@ -137,6 +146,121 @@ public final class SyncCoordinator: ObservableObject {
         refreshStateSummary()
     }
 
+    // MARK: - Journal
+
+    /// The journal, where one is kept now.
+    private var activeJournal: SyncJournal? { observesOnly ? nil : journal }
+
+    /// Notes the start of the app in the journal, with its version and settings.
+    public func journalStart(version: String, build: String, commit: String?) {
+        guard let journal = activeJournal else { return }
+        let settings = JournalSettings(config, mainPairId: Self.mainPairId)
+        journalSettings = settings
+        journal.write(JournalStart(version: version, build: build, commit: commit,
+                                   macOS: ProcessInfo.processInfo.operatingSystemVersionString, settings: settings))
+    }
+
+    /// Notes in the journal what macOS allows for notifications, or what came of them.
+    public func journalNotice(_ notice: JournalNotice) {
+        activeJournal?.write(notice)
+    }
+
+    /// Notes in the journal what happened to the app: it quit, the Mac slept or woke, or the app
+    /// was opened again.
+    public func journalApp(_ what: JournalApp.What) {
+        activeJournal?.write(JournalApp(what))
+    }
+
+    /// Notes an answer given in a notification that was not carried out, because its question was
+    /// no longer open or had changed since the notification was shown. The others are noted where
+    /// they are carried out. Without `check`, the question is gone and so is what it was about.
+    public func journalNotificationAnswer(_ check: DeletionCheck?, _ decision: DeletionDecision, result: JournalAnswer.Result) {
+        guard let journal = activeJournal else { return }
+        guard let check else {
+            journal.write(JournalAnswer(question: .deletion, answer: decision.rawValue, from: .notification, result: result))
+            return
+        }
+        journalAnswer(check, decision, from: .notification, result: result)
+    }
+
+    private func journalContext(pairId: String) -> JournalContext? {
+        activeJournal.map { JournalContext(journal: $0, run: currentRun, pairId: pairId) }
+    }
+
+    private func journalPair(_ run: Int, pairId: String, _ part: SyncReport) {
+        let why: JournalSync.Why? = part.fatalError.map { $0 == Self.calendarsChangedMessage ? .calendarsChanged : .error }
+        activeJournal?.write(JournalPair(run: run, pair: JournalCode(pairId), main: pairId == Self.mainPairId,
+                                         failed: part.fatalError != nil, why: why,
+                                         seconds: JournalSync.seconds(from: part.started, to: part.finished ?? Date()), counts: JournalCounts(part)))
+    }
+
+    private nonisolated static func journalWhy(_ reach: ExchangeReach) -> JournalSync.Why {
+        if case .unknown = reach { return .exchangeUnclear }
+        return .exchangeOut
+    }
+
+    /// Why a sync cannot run yet, for the journal.
+    private var notReadyWhy: JournalSkip.Why {
+        usesAppleCalendar && appleCalendarAccess != .granted ? .noCalendarAccess : .setupIncomplete
+    }
+
+    /// The journal's lines about the copies of one pair that stopped waiting for the server at a
+    /// look, and about the questions and answers about copies that ended there. `settled` is the
+    /// pair's records after the look settled them and before the questions about events that are
+    /// over were dropped, which gives `after`.
+    private nonisolated static func copyLines(run: Int?, pairId: String, before: SyncState, settled: SyncState, after: SyncState,
+                                              spared: [String], standing: [String: CopyStanding], now: Date, reached: Bool) -> [JournalCopy] {
+        let pairs = Dictionary(before.mappings.map { ($0.originKey, $0) }, uniquingKeysWith: { first, _ in first })
+        let sparedKeys = Set(spared)
+        var lines: [JournalCopy] = []
+        func line(_ key: String, _ outcome: JournalCopy.Outcome, written: Date? = nil, newCopy: Bool? = nil, doubt: CopyDoubt? = nil,
+                  remake: Bool? = nil) {
+            lines.append(JournalCopy(run: run, pair: JournalCode(pairId), event: JournalCode(key), start: pairs[key]?.originStart,
+                                     newCopy: newCopy, doubt: doubt, remake: remake, written: written, seen: now,
+                                     seconds: written.map { JournalSync.seconds(from: $0, to: now) }, outcome: outcome,
+                                     marked: before.ownProofOnly.contains(key) || settled.ownProofOnly.contains(key), reached: reached))
+        }
+        // The writes that stopped waiting: new copies and changes to copies.
+        for key in before.unconfirmedCopies.keys.sorted() where settled.unconfirmedCopies[key] == nil {
+            let second = before.unconfirmedCopies[key]!
+            let found = pairs[key].flatMap { standing[$0.copyId] }
+            let isNew = before.unconfirmedCreates.contains(key)
+            let written = before.writtenAt(key, second: second)
+            let standingDoubt = settled.copiesInDoubt[key] ?? settled.remakesApproved[key]
+            if sparedKeys.contains(key) {
+                line(key, .spared, written: written, newCopy: isNew)
+            } else if found == .missing {
+                line(key, .gone, written: written, newCopy: isNew)
+            } else if let doubt = settled.copiesInDoubt[key], before.copiesInDoubt[key] == nil {
+                line(key, .asked, written: written, newCopy: isNew, doubt: doubt)
+            } else if let doubt = standingDoubt {
+                line(key, .alreadyAsked, written: written, newCopy: isNew, doubt: doubt, remake: settled.remakesApproved[key] != nil)
+            } else if isNew, found == .onServer {
+                line(key, .idSeen, written: written, newCopy: true)
+            } else {
+                line(key, .sent, written: written, newCopy: isNew)
+            }
+        }
+        // Questions, and answers to make a copy again, that the look ended.
+        for key in Set(before.copiesInDoubt.keys).union(before.remakesApproved.keys).sorted()
+        where settled.copiesInDoubt[key] == nil && settled.remakesApproved[key] == nil {
+            let remake = before.remakesApproved[key] != nil
+            let doubt = before.copiesInDoubt[key] ?? before.remakesApproved[key]
+            switch pairs[key].flatMap({ standing[$0.copyId] }) {
+            case .onServer?: line(key, remake ? .remakeEnded : .questionEnded, doubt: doubt, remake: remake)
+            case .missing?: line(key, .questionGone, doubt: doubt, remake: remake)
+            default: break
+            }
+        }
+        // Those dropped because the event is over.
+        for key in Set(settled.copiesInDoubt.keys).union(settled.remakesApproved.keys).sorted()
+        where after.copiesInDoubt[key] == nil && after.remakesApproved[key] == nil {
+            let remake = settled.remakesApproved[key] != nil
+            line(key, .expired, doubt: settled.copiesInDoubt[key] ?? settled.remakesApproved[key], remake: remake)
+        }
+        return lines
+    }
+
     // MARK: - Configuration
 
     public func updateConfig(_ change: (inout AppConfig) -> Void) {
@@ -145,7 +269,19 @@ public final class SyncCoordinator: ObservableObject {
         change(&new)
         guard new != old else { return }
         config = new
-        do { try configStore.save(new) } catch { logger.error("Could not save configuration: \(error.localizedDescription)") }
+        do {
+            try configStore.save(new)
+        } catch {
+            logger.error("Could not save configuration: \(error.localizedDescription)")
+            activeJournal?.write(JournalProblem(.saveConfig, error: error))
+        }
+        if let journal = activeJournal, journalSettings != nil {
+            let settings = JournalSettings(new, mainPairId: Self.mainPairId)
+            if settings != journalSettings {
+                journalSettings = settings
+                journal.write(JournalSettingsChanged(settings: settings))
+            }
+        }
         logger.minimumLevel = new.logLevel
         if new.microsoft.clientId != old.microsoft.clientId || new.microsoft.tenant != old.microsoft.tenant ||
             new.google.clientId != old.google.clientId || new.google.clientSecret != old.google.clientSecret {
@@ -489,8 +625,9 @@ public final class SyncCoordinator: ObservableObject {
     }
 
     /// Every pair's saved state with the calendars of its two sides.
-    private var pairStores: [(store: SyncStateStore, calendars: [Side: String])] {
-        [(stateStore, calendarIds(other: mainWatchedOther))] + config.linked.map { (stateStore(forLinked: $0.id), calendarIds(other: $0.appleCalendarId)) }
+    private var pairStores: [(id: String, store: SyncStateStore, calendars: [Side: String])] {
+        [(Self.mainPairId, stateStore, calendarIds(other: mainWatchedOther))]
+            + config.linked.map { ($0.id, stateStore(forLinked: $0.id), calendarIds(other: $0.appleCalendarId)) }
     }
 
     /// The gates of a pair's sides, out of those made for the watched calendars.
@@ -516,12 +653,17 @@ public final class SyncCoordinator: ObservableObject {
             }
         }
         let watch = exchangeWatch
+        let journal = activeJournal
+        let run = currentRun
         var gates: [String: CreateGate] = [:]
         for id in watched {
             // The wait also watches the account; see `ExchangeWatch.waitForAny`.
             let outage = OutageFlag()
             gates[id] = CreateGate(waiting: waiting[id] ?? [], asked: asked[id] ?? [], outage: outage, confirm: { [weak self] ids in
+                let started = watch.now()
                 let arrived = await watch.waitForAny(of: ids, calendars: [id], outage: outage)
+                journal?.write(JournalWait(run: run, calendar: JournalCode(id), copies: ids.count, started: started,
+                                           seconds: JournalSync.seconds(from: started, to: watch.now()), arrived: arrived, outage: outage.isRaised))
                 if outage.isRaised { await self?.noteOutageInWait() }
                 return arrived
             })
@@ -543,6 +685,10 @@ public final class SyncCoordinator: ObservableObject {
         /// Copies without the server's id that are not asked about, because a copy written after
         /// them, within a minute, was seen with it, as the log names them.
         var spokenFor: [String] = []
+        /// New copies that still wait for the server after the look, over the pairs it settled.
+        var stillWaiting = 0
+        /// The journal's lines about the copies and questions it settled, to follow its own line.
+        var copyLines: [JournalCopy] = []
 
         func hold(_ purpose: ExchangeGate.Purpose) -> String? {
             watched.isEmpty ? nil : ExchangeGate.holdMessage(for: reach, purpose: purpose)
@@ -554,14 +700,16 @@ public final class SyncCoordinator: ObservableObject {
     /// those that have arrived are confirmed, and copies that show no sign of the server after
     /// their time are put to the user. Call only while `isSyncing` is set, so that no engine is
     /// writing the same records.
-    private func lookAtExchange(settling: Bool) async -> ExchangeLook {
+    private func lookAtExchange(settling: Bool, purpose: JournalLook.Purpose) async -> ExchangeLook {
         var result = ExchangeLook()
         result.watched = await watchedCalendarIds()
         guard !result.watched.isEmpty else {
             if exchangeStatus != .notWatched { exchangeStatus = .notWatched }
             return result
         }
+        let started = exchangeWatch.now()
         let look = await exchangeWatch.look(calendars: result.watched)
+        let lookSeconds = JournalSync.seconds(from: started, to: exchangeWatch.now())
         result.reach = look.reach
         let status = ExchangeStatus(look.reach, checkedAt: look.asked)
         if !status.isSameKind(as: exchangeStatus) {
@@ -581,6 +729,22 @@ public final class SyncCoordinator: ObservableObject {
             await settle(with: look, into: &result)
         } else if !look.reach.isReached {
             noteOutOfReach()
+        }
+        if let journal = activeJournal {
+            let reach: JournalLook.Reach
+            switch look.reach {
+            case .reached: reach = .reached
+            case .failed: reach = .failed
+            case .unknown: reach = .unclear
+            }
+            let settled = settling && !observesOnly
+            journal.write(JournalLook(run: currentRun, purpose: purpose, asked: look.asked, seconds: lookSeconds, reach: reach,
+                                      calendars: result.watched.count, accounts: look.accounts.map(JournalLook.Account.init),
+                                      settled: settled, confirmed: settled ? result.confirmed : nil,
+                                      spared: settled ? result.spokenFor.count : nil, newQuestions: settled ? result.inDoubt : nil,
+                                      doubtfulWrites: settled ? result.doubtfulWrites.count : nil,
+                                      stillWaiting: settled ? result.stillWaiting : nil))
+            for line in result.copyLines { journal.write(line) }
         }
         return result
     }
@@ -615,6 +779,7 @@ public final class SyncCoordinator: ObservableObject {
                 try pair.store.save(state)
             } catch {
                 logger.error("Could not save state: \(error.localizedDescription)")
+                activeJournal?.write(JournalProblem(.saveState, error: error))
             }
         }
     }
@@ -623,11 +788,11 @@ public final class SyncCoordinator: ObservableObject {
         // Only the app proper keeps the records; see `observesOnly`.
         guard !observesOnly else { return }
         forgetTimesIfClockWentBack(exchangeWatch.now())
-        var open: [(store: SyncStateStore, calendars: [Side: String], state: SyncState)] = []
+        var open: [(id: String, store: SyncStateStore, calendars: [Side: String], state: SyncState)] = []
         var ids: [String] = []
         for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
             guard let state = try? pair.store.load(), state.hasWritesToSettle else { continue }
-            open.append((pair.store, pair.calendars, state))
+            open.append((pair.id, pair.store, pair.calendars, state))
             // Also the copies the user is asked about or told the app to make again: one that
             // shows the server's id after all has arrived, and the matter is closed.
             for (side, id) in pair.calendars where result.watched.contains(id) {
@@ -642,7 +807,7 @@ public final class SyncCoordinator: ObservableObject {
         let rule = exchangeWatch.neighbours
         // What earlier looks left as proof that the account was sending; see `NeighbourRule`.
         let seen = witnesses(at: now)
-        for (store, calendars, loaded) in open {
+        for (pairId, store, calendars, loaded) in open {
             var state = loaded
             let askedBefore = Set(state.copiesInDoubt.keys)
             let outcome = state.settleUnconfirmed(standing: { standing[$0.copyId] }, accounts: look.accounts, reached: look.reach.isReached,
@@ -650,13 +815,20 @@ public final class SyncCoordinator: ObservableObject {
                                                   otherWitnesses: Self.witnesses(seen, for: calendars, of: store, watched: result.watched))
             // After the settling, so that a question raised just now about an event that has left
             // the synced days does not stand for one sync, counted and never shown.
+            let settled = state
             let dropped = state.dropCopyDoubts(before: past)
+            result.stillWaiting += state.unconfirmedCreates.filter { state.unconfirmedCopies[$0] != nil }.count
             guard outcome.changedSomething || dropped else { continue }
             do {
                 try store.save(state)
             } catch {
                 logger.error("Could not save state: \(error.localizedDescription)")
+                activeJournal?.write(JournalProblem(.saveState, error: error))
                 continue
+            }
+            if activeJournal != nil {
+                result.copyLines += Self.copyLines(run: currentRun, pairId: pairId, before: loaded, settled: settled, after: state,
+                                                   spared: outcome.spokenForKeys, standing: standing, now: now, reached: look.reach.isReached)
             }
             result.confirmed += outcome.confirmed
             // Named one by one, so that the log can answer later for what was taken as arrived.
@@ -712,6 +884,7 @@ public final class SyncCoordinator: ObservableObject {
                 try store.save(state)
             } catch {
                 logger.error("Could not save state: \(error.localizedDescription)")
+                activeJournal?.write(JournalProblem(.saveState, error: error))
             }
         }
     }
@@ -807,7 +980,7 @@ public final class SyncCoordinator: ObservableObject {
         guard unconfirmedCopies > 0 || unconfirmedWrites > 0 else { return false }
         isSyncing = true
         defer { finishRun() }
-        _ = await lookAtExchange(settling: true)
+        _ = await lookAtExchange(settling: true, purpose: .followUp)
         refreshStateSummary()
         return unconfirmedCopies > 0 || unconfirmedWrites > 0
     }
@@ -859,8 +1032,10 @@ public final class SyncCoordinator: ObservableObject {
                 providers.append(MissingCalendarProvider(side: side, displayName: "a calendar that is no longer set up"))
             }
         }
-        return SyncEngine(providerA: providers[0], providerB: providers[1], options: config.sync, state: state,
-                          persist: { try store.save($0) }, logger: logger, namespace: pairId == Self.mainPairId ? nil : pairId)
+        let engine = SyncEngine(providerA: providers[0], providerB: providers[1], options: config.sync, state: state,
+                                persist: { try store.save($0) }, logger: logger, namespace: pairId == Self.mainPairId ? nil : pairId)
+        engine.journal = journalContext(pairId: pairId)
+        return engine
     }
 
     /// Adds a calendar to sync with the work calendar. It starts out the careful way: its events are
@@ -893,18 +1068,35 @@ public final class SyncCoordinator: ObservableObject {
         defer { isSyncing = false }
         let state = (try? stateStore(forLinked: id).load()) ?? SyncState()
         if state.isInUse {
+            journalRuns += 1
+            let run = journalRuns
+            currentRun = run
+            defer { currentRun = nil }
+            let started = Date()
+            func note(_ outcome: JournalSync.Outcome, why: JournalSync.Why? = nil, error: Error? = nil, watched: Int?, report: SyncReport? = nil) {
+                activeJournal?.write(JournalSync(run: run, trigger: .unlink, dryRun: false, started: started, finished: Date(), outcome: outcome,
+                                                 why: why, error: error.map(JournalError.init), watched: watched,
+                                                 counts: report.map(JournalCounts.init)))
+            }
             // Its copies in the work calendar are deleted, which macOS has to pass on as well.
-            if let hold = await lookAtExchange(settling: false).hold(.change) { return hold }
+            let exchange = await lookAtExchange(settling: false, purpose: .beforeRemoval)
+            if let hold = exchange.hold(.change) {
+                note(.held, why: Self.journalWhy(exchange.reach), watched: exchange.watched.count)
+                return hold
+            }
             do {
                 let engine = try removalEngine(pairId: id, existing: await existingAppleCalendarIds())
                 let window = SyncWindow(pastDays: 400, futureDays: 400).interval(now: Date(), timeZone: .current)
                 let report = await engine.removeAllCopies(in: window)
                 if let problem = report.fatalError ?? report.issues.first?.message {
+                    note(.failed, why: .error, watched: exchange.watched.count, report: report)
                     refreshStateSummary()
                     return problem
                 }
+                note(.done, watched: exchange.watched.count, report: report)
                 logger.info("Removed \(report.deleted) copies made for \(row.appleCalendarName)")
             } catch {
+                note(.failed, why: .error, error: error, watched: exchange.watched.count)
                 return describe(error)
             }
         }
@@ -938,21 +1130,31 @@ public final class SyncCoordinator: ObservableObject {
 
     /// Carries out the user's decision on one waiting deletion and nothing else: no other event is
     /// synced by this. Returns an error text if it failed, in which case the question stays.
-    public func decide(_ check: DeletionCheck, _ decision: DeletionDecision) async -> String? {
-        await decide([check], decision)
+    /// `from` says for the journal where the answer was given.
+    public func decide(_ check: DeletionCheck, _ decision: DeletionDecision, from: JournalAnswer.Source = .window) async -> String? {
+        await decide([check], decision, from: from)
     }
 
     /// The same decision for several waiting deletions.
-    public func decide(_ checks: [DeletionCheck], _ decision: DeletionDecision) async -> String? {
+    public func decide(_ checks: [DeletionCheck], _ decision: DeletionDecision, from: JournalAnswer.Source = .window) async -> String? {
         // A demo has no calendars behind it, unless a test put simulated ones in.
         guard !isDemo || appleProviderFactory != nil, !checks.isEmpty else { return nil }
-        guard !isSyncing else { return Self.busyMessage }
+        guard !isSyncing else {
+            // A notification's answer waits for the sync and is tried again; see `DeletionNotifier`.
+            if from == .window { for check in checks { journalAnswer(check, decision, from: from, result: .refused) } }
+            return Self.busyMessage
+        }
         isSyncing = true
         defer { finishRun() }
         // What an earlier sync left unconfirmed is settled by the next sync, whose report shows it.
-        let exchange = await lookAtExchange(settling: false)
-        if let hold = exchange.hold(.change) { return hold }
+        let exchange = await lookAtExchange(settling: false, purpose: .beforeAnswer)
+        if let hold = exchange.hold(.change) {
+            for check in checks { journalAnswer(check, decision, from: from, result: .refused) }
+            return hold
+        }
         var problem: String?
+        // For the journal: how each answer came out, by the id of its question.
+        var results: [String: JournalAnswer.Result] = [:]
         for (pairId, group) in Dictionary(grouping: checks, by: \.pairId).sorted(by: { $0.key < $1.key }) {
             do {
                 let engine: SyncEngine
@@ -971,8 +1173,15 @@ public final class SyncCoordinator: ObservableObject {
                     guard state.bind(to: [workKey, "apple:\(row.appleCalendarId)"]) else { problem = problem ?? Self.calendarsChangedMessage; continue }
                     engine = linkedEngine(row, options: config.sync, state: state, planned: [], watched: exchange.watched)
                 }
+                engine.journal = journalContext(pairId: pairId)
+                let waitingBefore = Set(engine.state.pendingDeletions.map(\.id))
                 let report = await engine.resolve(Dictionary(uniqueKeysWithValues: group.map { ($0.entry.id, decision) }))
                 problem = problem ?? report.issues.first?.message
+                let waitingAfter = Set(engine.state.pendingDeletions.map(\.id))
+                for check in group {
+                    let id = check.entry.id
+                    results[check.id] = !waitingBefore.contains(id) ? .notOpen : waitingAfter.contains(id) ? .refused : .taken
+                }
             } catch {
                 problem = problem ?? describe(error)
             }
@@ -981,7 +1190,32 @@ public final class SyncCoordinator: ObservableObject {
         // A deletion in an Exchange calendar is confirmed by the account's next round. Looking soon
         // sees that round, before a later failure could cast doubt on what has long been sent.
         scheduleFollowUps()
+        for check in checks { journalAnswer(check, decision, from: from, result: results[check.id] ?? .refused) }
         return problem
+    }
+
+    private func journalAnswer(_ check: DeletionCheck, _ decision: DeletionDecision, from: JournalAnswer.Source, result: JournalAnswer.Result) {
+        guard let journal = activeJournal else { return }
+        let entry = check.entry
+        var line = JournalAnswer(question: .deletion, answer: decision.rawValue, from: from, result: result)
+        line.kind = entry.kind.rawValue
+        line.pair = JournalCode(check.pairId)
+        line.event = JournalCode(entry.journalKey)
+        line.start = entry.time.startInstant
+        line.repeats = entry.repeats
+        line.asked = entry.detectedAt
+        line.seconds = JournalSync.seconds(from: entry.detectedAt, to: Date())
+        journal.write(line)
+    }
+
+    private func journalAnswer(_ check: CopyCheck, _ answer: String, result: JournalAnswer.Result) {
+        guard let journal = activeJournal else { return }
+        var line = JournalAnswer(question: .copy, answer: answer, from: .window, result: result)
+        line.kind = check.doubt.rawValue
+        line.pair = JournalCode(check.pairId)
+        line.event = JournalCode(check.key)
+        line.start = check.start
+        journal.write(line)
     }
 
     // MARK: - Answers about copies Exchange has not confirmed
@@ -991,17 +1225,25 @@ public final class SyncCoordinator: ObservableObject {
     /// Returns an error text if the answer could not be recorded, in which case the question stays.
     public func answer(_ check: CopyCheck, _ answer: CopyAnswer) -> String? {
         // A sync works on the same records and saves them when it is done.
-        guard !isSyncing else { return Self.busyMessage }
+        guard !isSyncing else {
+            journalAnswer(check, answer.rawValue, result: .refused)
+            return Self.busyMessage
+        }
         let store = check.pairId == Self.mainPairId ? stateStore : stateStore(forLinked: check.pairId)
         var state = loadState(store)
         defer { refreshStateSummary() }
         // No longer open: the copy showed the server's id meanwhile, or it is gone.
-        guard state.answerCopyInDoubt(check.key, answer) else { return nil }
+        guard state.answerCopyInDoubt(check.key, answer) else {
+            journalAnswer(check, answer.rawValue, result: .notOpen)
+            return nil
+        }
         do {
             try store.save(state)
         } catch {
+            journalAnswer(check, answer.rawValue, result: .refused)
             return "Could not save your answer: \(describe(error))"
         }
+        journalAnswer(check, answer.rawValue, result: .taken)
         logger.info("Answer for the copy of \"\(check.title)\" in \(check.copyCalendar): \(CopyCheck.consequence(of: answer))")
         return nil
     }
@@ -1009,17 +1251,25 @@ public final class SyncCoordinator: ObservableObject {
     /// Takes back the answer to make a copy again, as long as no sync has done it. Its question is
     /// open again. Returns an error text if that could not be recorded.
     public func withdraw(_ remake: CopyCheck) -> String? {
-        guard !isSyncing else { return Self.busyMessage }
+        guard !isSyncing else {
+            journalAnswer(remake, "takenBack", result: .refused)
+            return Self.busyMessage
+        }
         let store = remake.pairId == Self.mainPairId ? stateStore : stateStore(forLinked: remake.pairId)
         var state = loadState(store)
         defer { refreshStateSummary() }
         // A sync has made it again meanwhile, or the copy showed the server's id.
-        guard state.withdrawRemake(remake.key) else { return nil }
+        guard state.withdrawRemake(remake.key) else {
+            journalAnswer(remake, "takenBack", result: .notOpen)
+            return nil
+        }
         do {
             try store.save(state)
         } catch {
+            journalAnswer(remake, "takenBack", result: .refused)
             return "Could not save your answer: \(describe(error))"
         }
+        journalAnswer(remake, "takenBack", result: .taken)
         logger.info("The copy of \"\(remake.title)\" in \(remake.copyCalendar) is not made again after all; its question is open again")
         return nil
     }
@@ -1089,7 +1339,9 @@ public final class SyncCoordinator: ObservableObject {
     /// running is run once afterwards. A preview asked for meanwhile is dropped.
     @discardableResult
     public func syncNow(dryRun: Bool = false, automatic: Bool = false) async -> SyncReport? {
+        let trigger: JournalSync.Trigger = dryRun ? .preview : automatic ? .automatic : .manual
         if isSyncing {
+            activeJournal?.write(JournalSkip(trigger: trigger, why: .busy))
             if !dryRun {
                 // A manual request outranks an automatic one.
                 queuedRunIsAutomatic = (queuedRunIsAutomatic ?? true) && automatic
@@ -1098,12 +1350,19 @@ public final class SyncCoordinator: ObservableObject {
             return nil
         }
         guard isReadyToSync else {
+            activeJournal?.write(JournalSkip(trigger: trigger, why: notReadyWhy))
             lastError = setupProblems.first ?? "Not configured"
             return nil
         }
         isSyncing = true
         defer { finishRun() }
+        journalRuns += 1
+        let run = journalRuns
+        currentRun = run
+        defer { currentRun = nil }
+        let started = Date()
         outageInWaitNoted = false
+        var watchedCount: Int?
         do {
             var options = config.sync
             // A start that only reports writes nothing, whatever it asks for; see `observesOnly`.
@@ -1115,7 +1374,8 @@ public final class SyncCoordinator: ObservableObject {
             // A copy written into an Exchange calendar while macOS cannot reach the server stays on
             // this Mac and is not sent later. So the sync waits, as a whole: what the work calendar
             // shows here is out of date then anyway. A preview writes nothing and goes ahead.
-            let exchange = await lookAtExchange(settling: !options.dryRun)
+            let exchange = await lookAtExchange(settling: !options.dryRun, purpose: options.dryRun ? .beforePreview : .beforeSync)
+            watchedCount = exchange.watched.count
             let hold = exchange.hold(.sync)
             if let hold, !options.dryRun {
                 var report = SyncReport(started: Date())
@@ -1126,6 +1386,8 @@ public final class SyncCoordinator: ObservableObject {
                 lastReport = report
                 lastError = hold
                 refreshStateSummary()
+                activeJournal?.write(JournalSync(run: run, trigger: trigger, dryRun: false, started: started, finished: Date(),
+                                                 outcome: .held, why: Self.journalWhy(exchange.reach), watched: watchedCount))
                 return report
             }
             var watchedWrites = 0
@@ -1144,7 +1406,9 @@ public final class SyncCoordinator: ObservableObject {
                                         foreignIds: [.a: workCopies(ofPairsOtherThan: Self.mainPairId)],
                                         watchedSides: watchedSides(other: mainWatchedOther, in: exchange.watched),
                                         createGates: sideGates(other: mainWatchedOther, from: gates), clock: exchangeWatch.now)
+                engine.journal = journalContext(pairId: Self.mainPairId)
                 report = await engine.run()
+                journalPair(run, pairId: Self.mainPairId, report)
                 planned = engine.plannedCopies[.a] ?? []
                 watchedWrites += engine.watchedWrites
             } else {
@@ -1153,6 +1417,7 @@ public final class SyncCoordinator: ObservableObject {
                 report.fatalError = Self.calendarsChangedMessage
                 report.finished = Date()
                 logger.error(Self.calendarsChangedMessage)
+                journalPair(run, pairId: Self.mainPairId, report)
             }
 
             // A newly added calendar waits for a manual sync, as the very first sync does.
@@ -1164,6 +1429,7 @@ public final class SyncCoordinator: ObservableObject {
                     var state = loadState(stateStore(forLinked: row.id))
                     if state.bind(to: [workKey, "apple:\(row.appleCalendarId)"]) {
                         let engine = linkedEngine(row, options: options, state: state, planned: planned, watched: exchange.watched, gates: gates)
+                        engine.journal = journalContext(pairId: row.id)
                         part = await engine.run()
                         planned += engine.plannedCopies[.a] ?? []
                         watchedWrites += engine.watchedWrites
@@ -1172,6 +1438,7 @@ public final class SyncCoordinator: ObservableObject {
                         part.fatalError = Self.calendarsChangedMessage
                         logger.error("\(row.appleCalendarName): \(Self.calendarsChangedMessage)")
                     }
+                    journalPair(run, pairId: row.id, part)
                     let ran = part.fatalError == nil
                     if let failure = part.fatalError {
                         // One calendar failing must not hide what happened with the others.
@@ -1201,7 +1468,7 @@ public final class SyncCoordinator: ObservableObject {
                 // Have the writes arrived? Those that have are confirmed. The others wait, and the
                 // app looks again shortly.
                 await exchangeWatch.sleep(confirmationDelay)
-                let after = await lookAtExchange(settling: true)
+                let after = await lookAtExchange(settling: true, purpose: .afterSync)
                 report.issues += issues(from: after)
                 report.finished = Date()
             }
@@ -1216,11 +1483,17 @@ public final class SyncCoordinator: ObservableObject {
             if !options.dryRun, report.fatalError == nil, !config.setupConfirmed {
                 updateConfig { $0.setupConfirmed = true }
             }
+            activeJournal?.write(JournalSync(run: run, trigger: trigger, dryRun: options.dryRun, started: started, finished: Date(),
+                                             outcome: report.fatalError == nil ? .done : .failed,
+                                             why: report.fatalError.map { $0 == Self.calendarsChangedMessage ? .calendarsChanged : .error },
+                                             watched: watchedCount, counts: JournalCounts(report)))
             return report
         } catch {
             let msg = describe(error)
             logger.error("Sync could not start: \(msg)")
             lastError = msg
+            activeJournal?.write(JournalSync(run: run, trigger: trigger, dryRun: dryRun || config.sync.dryRun || observesOnly, started: started,
+                                             finished: Date(), outcome: .failed, why: .error, error: JournalError(error), watched: watchedCount))
             return nil
         }
     }
@@ -1233,19 +1506,28 @@ public final class SyncCoordinator: ObservableObject {
         guard !isSyncing else { return nil }
         isSyncing = true
         defer { isSyncing = false }
+        journalRuns += 1
+        let run = journalRuns
+        currentRun = run
+        defer { currentRun = nil }
+        let started = Date()
         // The deletions in an Exchange calendar have to reach the server, or the copies stay there.
-        if let hold = await lookAtExchange(settling: false).hold(.change) {
+        let exchange = await lookAtExchange(settling: false, purpose: .beforeRemoval)
+        if let hold = exchange.hold(.change) {
             var report = SyncReport(started: Date())
             report.held = true
             report.fatalError = hold
             report.finished = Date()
             lastReport = report
             lastError = hold
+            activeJournal?.write(JournalSync(run: run, trigger: .removal, dryRun: false, started: started, finished: Date(),
+                                             outcome: .held, why: Self.journalWhy(exchange.reach), watched: exchange.watched.count))
             return report
         }
         let window = SyncWindow(pastDays: 400, futureDays: 400).interval(now: Date(), timeZone: .current)
         let existing = await existingAppleCalendarIds()
         var report = SyncReport(started: Date())
+        var thrown: Error?
         // Copies in the work calendar that the user chose to keep, whichever pair made them.
         var kept = ((try? stateStore.load()) ?? SyncState()).keptMarks(on: .a, namespace: nil)
         for row in config.linked {
@@ -1265,6 +1547,7 @@ public final class SyncCoordinator: ObservableObject {
         } catch {
             report.fatalError = describe(error)
             logger.error("Could not remove the copies: \(report.fatalError!)")
+            thrown = error
         }
         report.parts = []
         report.finished = Date()
@@ -1277,6 +1560,9 @@ public final class SyncCoordinator: ObservableObject {
             }
         }
         refreshStateSummary()
+        activeJournal?.write(JournalSync(run: run, trigger: .removal, dryRun: false, started: started, finished: Date(),
+                                         outcome: report.fatalError == nil ? .done : .failed, why: report.fatalError == nil ? nil : .error,
+                                         error: thrown.map(JournalError.init), watched: exchange.watched.count, counts: JournalCounts(report)))
         return report
     }
 
@@ -1301,6 +1587,7 @@ public final class SyncCoordinator: ObservableObject {
                     await self.syncNow(automatic: true)
                 } else {
                     self.logger.debug("Scheduler: waiting for setup or for the first manual sync")
+                    self.activeJournal?.write(JournalSkip(trigger: .automatic, why: self.isReadyToSync ? .waitingForFirstSync : self.notReadyWhy))
                 }
                 delay = interval
             }
