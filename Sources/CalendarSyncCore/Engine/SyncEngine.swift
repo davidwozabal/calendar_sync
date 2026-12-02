@@ -40,6 +40,8 @@ public final class SyncEngine: @unchecked Sendable {
     private let gates: [Side: CreateGate]
     /// Sides for which this run has said that new copies are held back.
     private var deferralSaid = Set<Side>()
+    /// The sides on which a gate saw the account failing, once noted; see `mayCreate`.
+    private var outageNoted = Set<Side>()
     private let clock: @Sendable () -> Date
     /// How many writes this engine made into calendars whose account the app watches.
     public private(set) var watchedWrites = 0
@@ -414,7 +416,13 @@ public final class SyncEngine: @unchecked Sendable {
             state.pendingDeletions.append(entry)
             report.checksAdded += 1
             let why = entry.kind == .originalGone ? "its original was deleted" : "its copy was deleted"
-            let action = "Ask before deleting \"\(entry.title)\" on \(calendar) (\(why))"
+            // With its day, like every other line: a title alone does not say which event of a week is meant.
+            let when: String
+            switch entry.time {
+            case .allDay(let start, _): when = start.description
+            case .timed(let start, _, _): when = ISO8601.string(start)
+            }
+            let action = "Ask before deleting \"\(entry.title)\" @ \(when) on \(calendar) (\(why))"
             report.actions.append(action)
             logger.info(action)
             if !options.dryRun { save(&report) }
@@ -882,7 +890,7 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
                                  originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), originTime: o.time))
-            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
+            noteNewCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!))
             gates[originSide.other]?.created(copyId)
             report.created += 1
             save(&report)
@@ -1022,16 +1030,36 @@ public final class SyncEngine: @unchecked Sendable {
     /// Records that a copy was written into a calendar whose account the app watches. It counts as
     /// unconfirmed until it is seen to have reached the server; see `ExchangeWatch.delivery`.
     private func noteCopyWritten(on side: Side, originKey: String, isNew: Bool) {
-        guard watched.contains(side) else { return }
-        state.noteUnconfirmedCopy(originKey, at: writeTime(), isNew: isNew)
+        guard watched.contains(side) else {
+            // Not watched just now, as with the check switched off. A new copy of this original
+            // that still waits on record is no witness from here on and has none: the time on
+            // record is no longer that of the copy in the calendar; see `SyncState.ownProofOnly`.
+            state.settleByOwnProofOnly(originKey)
+            return
+        }
+        let now = clock()
+        state.noteUnconfirmedCopy(originKey, at: Self.toTheSecond(now), isNew: isNew, instant: now)
         watchedWrites += 1
+    }
+
+    /// The same for a new copy. One that the user once did not find in Outlook, and that the app
+    /// makes again, is settled by its own id or the user only: why the earlier one was missing is
+    /// not known, so whether this one arrives is not left to a neighbouring copy.
+    private func noteNewCopyWritten(on side: Side, originKey: String) {
+        noteCopyWritten(on: side, originKey: originKey, isNew: true)
+        if state.remakesUnwritten.removeValue(forKey: originKey) != nil { state.settleByOwnProofOnly(originKey) }
     }
 
     /// Whether one more copy may be created on `side` now; see `CreateGate`. A copy that may not is
     /// counted as held back and left for a later sync, which finds its original without a copy.
     private func mayCreate(on side: Side, provider: CalendarProvider, report: inout SyncReport) async -> Bool {
         guard !options.dryRun, let gate = gates[side] else { return true }
-        if await gate.mayCreate() { return true }
+        let allowed = await gate.mayCreate()
+        // The account was seen failing while the gate waited. A copy written before may be one
+        // that never leaves this Mac, so no neighbouring copy may speak for it. Noted at once, so
+        // that it holds should the app quit before the sync is over.
+        if gate.outage.isRaised, outageNoted.insert(side).inserted, state.noteOutOfReach() { save(&report) }
+        if allowed { return true }
         report.deferred += 1
         if deferralSaid.insert(side).inserted {
             logger.warning("The first new copies on \(provider.displayName) have not reached the server yet. The others wait until they have.")
@@ -1042,7 +1070,11 @@ public final class SyncEngine: @unchecked Sendable {
     /// The state is saved to the second, so the time is cut to the second here already. A write
     /// then counts as a little earlier than it was, which only makes its confirmation stricter.
     private func writeTime() -> Date {
-        Date(timeIntervalSince1970: clock().timeIntervalSince1970.rounded(.down))
+        Self.toTheSecond(clock())
+    }
+
+    private static func toTheSecond(_ time: Date) -> Date {
+        Date(timeIntervalSince1970: time.timeIntervalSince1970.rounded(.down))
     }
 
     /// The same for a write that cannot be made again: a change to an original, or a deletion.
@@ -1081,6 +1113,10 @@ public final class SyncEngine: @unchecked Sendable {
             state.remakesApproved.removeValue(forKey: m.originKey)
             state.copiesInDoubt.removeValue(forKey: m.originKey)
             state.forgetUnconfirmedCopy(m.originKey)
+            // The user's answer is gone with the pair. Should the new copy be written only by a
+            // later run, this is what says that it is one the user did not find before. Under
+            // both ids the original may go by: the pair's, and the one it was read by now.
+            for key in Set([m.originKey, Mapping.key(originSide, o.id!)]) { state.remakesUnwritten[key] = m.originStart }
             save(&report)
             let stored = try await provider.createEvent(expected)
             guard let copyId = stored.id else { throw ProviderError.invalidResponse("created event has no id") }
@@ -1088,7 +1124,8 @@ public final class SyncEngine: @unchecked Sendable {
                                  originFingerprint: Fingerprint.content(of: o, includeAttendees: true),
                                  copyFingerprint: Fingerprint.content(of: stored, includeAttendees: false),
                                  originStart: o.time.startInstant, originTitle: o.title, lastSyncedAt: Date(), originTime: o.time))
-            noteCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!), isNew: true)
+            noteNewCopyWritten(on: originSide.other, originKey: Mapping.key(originSide, o.id!))
+            state.remakesUnwritten.removeValue(forKey: m.originKey)
             gates[originSide.other]?.created(copyId)
             report.remade += 1
             save(&report)

@@ -417,8 +417,10 @@ enum ExchangeCheckTests {
     private static func settling() async throws {
         var state = SyncState()
         state.mappings = [mapping("o1", copy: "c1"), mapping("o2", copy: "c2"), mapping("o3", copy: "c3"), mapping("o4", copy: "c4")]
-        // Three new copies and one changed one, all written at the same second.
-        for key in ["b:o1", "b:o2", "b:o3"] { state.noteUnconfirmedCopy(key, at: at(1), isNew: true) }
+        // Three new copies and one changed one. The second was written a second after the first,
+        // so the first, once it is seen with its id, is no witness for it; see `NeighbourRule`.
+        for key in ["b:o1", "b:o3"] { state.noteUnconfirmedCopy(key, at: at(1), isNew: true) }
+        state.noteUnconfirmedCopy("b:o2", at: at(2), isNew: true)
         state.noteUnconfirmedCopy("b:o4", at: at(1), isNew: false)
         state.unconfirmedWrites = [UnconfirmedWrite(side: .a, time: at(1), action: "W1"), UnconfirmedWrite(side: .a, time: at(50), action: "W2")]
         expectEqual(state.earliestUnconfirmedWrite, at(1))

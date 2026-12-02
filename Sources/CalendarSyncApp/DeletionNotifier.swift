@@ -17,6 +17,11 @@ final class DeletionNotifier: NSObject, ObservableObject {
     enum Permission: Equatable { case unknown, notAsked, allowed, denied }
 
     @Published private(set) var permission: Permission = .unknown
+    /// The same in full, with how macOS shows the notifications. Nil until it has been read.
+    @Published private(set) var allowance: NoticeAllowance?
+    /// What became of the last test notification, for the Sync tab.
+    @Published private(set) var testResult: String?
+    @Published private(set) var isTesting = false
     /// Opens the Settings window. Only a view can get hold of that action, so the menu bar label
     /// hands it over.
     var openSettings: (() -> Void)?
@@ -29,7 +34,6 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private var answering = Set<String>()
     private var isReady = false
     private var hasAsked = false
-    private var reportedPostFailure = false
     /// Which notice about the Exchange account is showing, if any; see `syncExchangeNotice`.
     private var exchangeNoticeKind: String?
     /// Since when the sync has been waiting for Exchange, as far as this object saw it.
@@ -42,14 +46,10 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private nonisolated static let deleteAction = "delete"
     private nonisolated static let keepAction = "keep"
     private nonisolated static let stampKey = "stamp"
-    private nonisolated static let failurePrefix = "failed/"
     private nonisolated static let thread = "deletions"
-    private nonisolated static let exchangeNotice = "exchange"
     /// A sync that waits is only worth a notice once it has waited this long, in seconds. Right
     /// after the Mac wakes up there is often no network yet, and the next sync goes through.
     private nonisolated static let exchangePatience: TimeInterval = 300
-    private nonisolated static let doubtfulPrefix = "doubtful/"
-    private nonisolated static let copyPrefix = "copycheck/"
     /// How long an answer waits for a running sync, in seconds.
     private nonisolated static let patience = 180
 
@@ -117,23 +117,22 @@ final class DeletionNotifier: NSObject, ObservableObject {
     /// Reads what macOS allows, asks once if it was never asked, and brings the notices in line.
     func refreshPermission() async {
         guard let center, let coordinator else { return }
-        let status: UNAuthorizationStatus = await withCheckedContinuation { c in
-            center.getNotificationSettings { c.resume(returning: $0.authorizationStatus) }
-        }
+        let read = await Self.settings(of: center).allowance
         let now: Permission
-        switch status {
-        case .notDetermined: now = .notAsked
+        switch read.permission {
+        case .notAsked: now = .notAsked
         case .denied: now = .denied
-        default: now = .allowed
+        case .allowed: now = .allowed
         }
-        if now != permission {
-            if permission != .unknown || now == .denied {
-                coordinator.logger.info(now == .allowed ? "Notifications for deleted events are allowed"
-                    : now == .denied ? "macOS does not let CalendarSync show notifications; deleted events still wait under Settings, Sync"
-                    : "Notifications for deleted events have not been allowed yet")
-            }
-            permission = now
+        // Noted at every start and whenever it changes. Without that line the log cannot tell why
+        // a question was not seen.
+        if read != allowance {
+            coordinator.logger.info(read.logLine)
+            // What a test found may not hold any more.
+            if allowance != nil { testResult = nil }
+            allowance = read
         }
+        if now != permission { permission = now }
         // A copy Exchange has not confirmed is something the user has to learn about, also with
         // the notices for deleted events switched off.
         if now == .notAsked, coordinator.config.notifyDeletions || !coordinator.copyChecks.isEmpty { askOnce() }
@@ -144,35 +143,210 @@ final class DeletionNotifier: NSObject, ObservableObject {
     }
 
     /// Brings up the system's question whether this app may show notifications. The reply can come
-    /// much later, or never if the question is ignored, so nothing waits for it.
-    private func askOnce() {
-        guard let center, !hasAsked else { return }
+    /// much later, or never if the question is ignored, so nothing waits for it. The app asks once
+    /// by itself; `again` is for when the user asked for a notification.
+    private func askOnce(again: Bool = false) {
+        guard let center, again || !hasAsked else { return }
         hasAsked = true
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] _, error in
             let refusal = error?.localizedDescription
             Task { @MainActor in
                 if let refusal {
-                    self?.coordinator?.logger.warning("macOS did not take the request to show notifications: \(refusal). Deleted events still wait under Settings, Sync.")
+                    self?.coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take the request to show them: \(refusal). Deleted events still wait under Settings, Sync.")
                 }
                 await self?.refreshPermission()
             }
         }
     }
 
+    /// What macOS allows this app, and the same as macOS words it.
+    static func settings(of center: UNUserNotificationCenter) async -> (allowance: NoticeAllowance, raw: String) {
+        await withCheckedContinuation { c in
+            center.getNotificationSettings { c.resume(returning: (allowance(from: $0), rawLine(from: $0))) }
+        }
+    }
+
+    nonisolated static func allowance(from settings: UNNotificationSettings) -> NoticeAllowance {
+        let permission: NoticeAllowance.Permission
+        switch settings.authorizationStatus {
+        case .notDetermined: permission = .notAsked
+        case .denied: permission = .denied
+        default: permission = .allowed
+        }
+        let style: NoticeAllowance.Style
+        if settings.alertSetting == .disabled {
+            style = .none
+        } else {
+            switch settings.alertStyle {
+            case .none: style = .none
+            case .alert: style = .alert
+            default: style = .banner
+            }
+        }
+        return NoticeAllowance(permission: permission, style: style, inCenter: settings.notificationCenterSetting != .disabled,
+                               sound: settings.soundSetting != .disabled)
+    }
+
+    /// The settings as macOS words them, for a report.
+    nonisolated static func rawLine(from settings: UNNotificationSettings) -> String {
+        func word(_ setting: UNNotificationSetting) -> String {
+            switch setting {
+            case .enabled: return "on"
+            case .disabled: return "off"
+            case .notSupported: return "not supported"
+            @unknown default: return "other"
+            }
+        }
+        let status: String
+        switch settings.authorizationStatus {
+        case .notDetermined: status = "not determined"
+        case .denied: status = "denied"
+        case .authorized: status = "authorized"
+        case .provisional: status = "provisional"
+        @unknown default: status = "other"
+        }
+        let style: String
+        switch settings.alertStyle {
+        case .none: style = "none"
+        case .banner: style = "banner"
+        case .alert: style = "alert"
+        @unknown default: style = "other"
+        }
+        return "authorization=\(status) alerts=\(word(settings.alertSetting)) style=\(style) center=\(word(settings.notificationCenterSetting)) sound=\(word(settings.soundSetting)) lock screen=\(word(settings.lockScreenSetting)) time sensitive=\(word(settings.timeSensitiveSetting))"
+    }
+
+    /// The ids of this app's notifications that macOS lists as delivered.
+    static func deliveredIds(of center: UNUserNotificationCenter) async -> [String] {
+        await withCheckedContinuation { c in
+            center.getDeliveredNotifications { c.resume(returning: $0.map(\.request.identifier)) }
+        }
+    }
+
+    /// How many notifications of each kind there are among `ids`. Kinds only: an id can hold
+    /// the id of an event.
+    nonisolated static func kinds(_ ids: [String]) -> String {
+        guard !ids.isEmpty else { return "none" }
+        var counts: [String: Int] = [:]
+        for id in ids {
+            let kind = id.hasPrefix(NoticeId.testPrefix) ? "test" : id == NoticeId.exchange ? "waiting for Exchange" : id.hasPrefix(NoticeId.copyPrefix) ? "copy questions"
+                : id.hasPrefix(NoticeId.doubtfulPrefix) ? "changes in doubt" : id.hasPrefix(NoticeId.failurePrefix) ? "answers not carried out" : "deleted events"
+            counts[kind, default: 0] += 1
+        }
+        return counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+    }
+
+    /// Notes in the log that notifications were handed to macOS. Without that line the log cannot
+    /// tell a notification nobody saw from one that was never made.
+    private func noteHanded(_ count: Int, _ one: String, _ many: String) {
+        guard count > 0 else { return }
+        coordinator?.logger.info(NoticeAllowance.logPrefix + (count == 1 ? "1 \(one)" : "\(count) \(many)") + " handed to macOS")
+    }
+
+    /// For a notification whose refusal changes nothing else: notes it in the log.
+    private func refused(_ what: String) -> @Sendable (Error?) -> Void {
+        { [weak self] error in
+            guard let text = error?.localizedDescription else { return }
+            Task { @MainActor in self?.coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take \(what): \(text)") }
+        }
+    }
+
+    private func noteWithdrawn(_ count: Int, _ what: String) {
+        guard count > 0 else { return }
+        coordinator?.logger.info(NoticeAllowance.logPrefix + "\(count) about \(what) taken away again")
+    }
+
+    // MARK: - A test
+
+    /// Shows one notification that asks nothing, so that the user sees whether macOS shows this
+    /// app's notifications at all. The user asked for it, so macOS may put its question again
+    /// where it has no answer yet.
+    func showTest() async {
+        guard let center, let coordinator, !isTesting else { return }
+        isTesting = true
+        defer { isTesting = false }
+        let askedBefore = hasAsked
+        await refreshPermission()
+        guard let allowance else { return }
+        guard allowance.permission == .allowed else {
+            // Not a second time where reading the permission has put macOS's question just now.
+            if allowance.permission == .notAsked, askedBefore || !hasAsked { askOnce(again: true) }
+            testResult = allowance.testResult(refusal: nil, listed: false)
+            coordinator.logger.info(NoticeAllowance.logPrefix + "a test was asked for and none shown, because macOS "
+                                    + (allowance.permission == .denied ? "does not allow them" : "has no answer yet to its question"))
+            return
+        }
+        await Self.removeTests(from: center)
+        let (id, refusal) = await Self.postTest(to: center)
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        let listed = await Self.deliveredIds(of: center).contains(id)
+        testResult = allowance.testResult(refusal: refusal, listed: listed)
+        let line = NoticeAllowance.logPrefix + "a test was handed to macOS, "
+            + (refusal.map { "which did not take it: \($0)" } ?? "and it is \(listed ? "listed" : "not listed") in Notification Center two seconds later")
+        if refusal == nil { coordinator.logger.info(line) } else { coordinator.logger.warning(line) }
+    }
+
+    /// Hands a test notification to macOS. Returns its id, and what macOS said if it did not take it.
+    static func postTest(to center: UNUserNotificationCenter) async -> (id: String, refusal: String?) {
+        let content = UNMutableNotificationContent()
+        content.title = "CalendarSync can show notifications"
+        content.body = "This is the test you asked for. Questions about deleted events and about copies appear like this."
+        content.sound = .default
+        let id = NoticeId.testPrefix + UUID().uuidString
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        let refusal: String? = await withCheckedContinuation { c in
+            center.add(request) { c.resume(returning: $0?.localizedDescription) }
+        }
+        return (id, refusal)
+    }
+
+    /// Takes the test notifications of earlier tries out of Notification Center.
+    static func removeTests(from center: UNUserNotificationCenter) async {
+        let earlier = await deliveredIds(of: center).filter { $0.hasPrefix(NoticeId.testPrefix) }
+        if !earlier.isEmpty { center.removeDeliveredNotifications(withIdentifiers: earlier) }
+    }
+
+    /// For `--notify-check`: what macOS allows this app, and one test notification if it is
+    /// allowed already. It never asks macOS for the permission, so it brings up no question.
+    static func check(write: (String) -> Void) async {
+        guard Bundle.main.bundleIdentifier != nil else {
+            write("not started as an app, so there is nobody to show notifications for")
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        let (allowance, raw) = await settings(of: center)
+        write(allowance.logLine)
+        write("as macOS words it: \(raw)")
+        write("in Notification Center from CalendarSync now: \(kinds(await deliveredIds(of: center)))")
+        guard allowance.permission == .allowed else {
+            write("test: none shown, because macOS does not allow it. This check never asks macOS for the permission.")
+            return
+        }
+        // Without an answer to this macOS shows nothing on the screen for an app that is in front.
+        let presenter = TestPresenter()
+        center.delegate = presenter
+        await removeTests(from: center)
+        let (id, refusal) = await postTest(to: center)
+        write("test: handed to macOS at \(ISO8601.string(Date())), \(refusal.map { "which did not take it: \($0)" } ?? "which took it")")
+        guard refusal == nil else { return }
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        write("test: listed in Notification Center six seconds later: \(await deliveredIds(of: center).contains(id) ? "yes" : "no")")
+        write("test: macOS asked the app how to show it, as it does for an app in front: \(presenter.wasAsked ? "yes" : "no")")
+        center.removeDeliveredNotifications(withIdentifiers: [id])
+        write("test: taken away again")
+    }
+
     /// Notices of an earlier run whose questions have ended since.
     private func clearLeftovers() async {
         guard let center, let coordinator else { return }
-        let delivered: [String] = await withCheckedContinuation { c in
-            center.getDeliveredNotifications { c.resume(returning: $0.map(\.request.identifier)) }
-        }
+        let delivered = await Self.deliveredIds(of: center)
         let open = coordinator.config.notifyDeletions ? Set(coordinator.deletionChecks.map(\.id)) : []
         // The notice of a copy question that is still open stays as it is, and is not shown anew.
         // Taking it away and showing it again at once could lose the new one.
-        let openCopies = Set(coordinator.copyChecks.map { Self.copyPrefix + $0.id })
+        let openCopies = Set(coordinator.copyChecks.map { NoticeId.copyPrefix + $0.id })
         copyNoticesShown = Set(delivered).intersection(openCopies)
         // A note that a change may not have reached Exchange stays until the user closes it. The
         // one about waiting for Exchange is shown anew once this run has looked.
-        let stale = delivered.filter { !open.contains($0) && !$0.hasPrefix(Self.doubtfulPrefix) && !openCopies.contains($0) }
+        let stale = delivered.filter { !open.contains($0) && !$0.hasPrefix(NoticeId.doubtfulPrefix) && !openCopies.contains($0) }
         if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
     }
 
@@ -183,14 +357,16 @@ final class DeletionNotifier: NSObject, ObservableObject {
         let checks = coordinator.deletionChecks.filter { !answering.contains($0.id) }
         let change = board.update(with: checks, showing: showing)
         if !change.withdraw.isEmpty {
-            let ids = change.withdraw + change.withdraw.map { Self.failurePrefix + $0 }
+            let ids = change.withdraw + change.withdraw.map { NoticeId.failurePrefix + $0 }
             center.removeDeliveredNotifications(withIdentifiers: ids)
             center.removePendingNotificationRequests(withIdentifiers: ids)
+            noteWithdrawn(change.withdraw.count, "deleted events")
         }
         // The notice shown last lies on top, so the earliest event goes last. One sound for all.
         for (index, notice) in change.post.reversed().enumerated() {
             post(notice, withSound: index == change.post.count - 1)
         }
+        noteHanded(change.post.count, "question about a deleted event", "questions about deleted events")
     }
 
     private func post(_ notice: DeletionNotice, withSound: Bool) {
@@ -213,9 +389,8 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private func postFailed(_ id: String, _ text: String) {
         // Tried again when the questions next change.
         board.forget(id)
-        guard !reportedPostFailure else { return }
-        reportedPostFailure = true
-        coordinator?.logger.warning("Could not show a notification for a deleted event: \(text). The question is under Settings, Sync.")
+        // Every time: the log is where a notification nobody saw is looked for.
+        coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take a question about a deleted event: \(text). The question is under Settings, Sync.")
     }
 
     // MARK: - The Exchange account
@@ -237,7 +412,7 @@ final class DeletionNotifier: NSObject, ObservableObject {
             exchangeWaitingSince = nil
             if exchangeNoticeKind != nil {
                 exchangeNoticeKind = nil
-                center.removeDeliveredNotifications(withIdentifiers: [Self.exchangeNotice])
+                center.removeDeliveredNotifications(withIdentifiers: [NoticeId.exchange])
             }
             return
         }
@@ -254,9 +429,10 @@ final class DeletionNotifier: NSObject, ObservableObject {
             content.title = "CalendarSync could not check Exchange"
             content.body = "It could not tell whether macOS reaches Exchange, so nothing is synced. The reason is under Settings, Sync."
         }
-        content.threadIdentifier = Self.exchangeNotice
+        content.threadIdentifier = NoticeId.exchange
         content.sound = .default
-        center.add(UNNotificationRequest(identifier: Self.exchangeNotice, content: content, trigger: nil), withCompletionHandler: nil)
+        center.add(UNNotificationRequest(identifier: NoticeId.exchange, content: content, trigger: nil), withCompletionHandler: refused("the note that the sync waits for Exchange"))
+        noteHanded(1, "note that the sync waits for Exchange", "")
     }
 
     /// A change to one of the user's own events that may not have left this Mac cannot be repeated
@@ -269,11 +445,12 @@ final class DeletionNotifier: NSObject, ObservableObject {
             let content = UNMutableNotificationContent()
             content.title = "A change may not have reached Exchange"
             content.body = "macOS lost its line to Exchange right after: \(action). Compare this event with Outlook."
-            content.threadIdentifier = Self.exchangeNotice
+            content.threadIdentifier = NoticeId.exchange
             if offset == 0 { content.sound = .default }
-            let id = Self.doubtfulPrefix + UUID().uuidString
-            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil)
+            let id = NoticeId.doubtfulPrefix + UUID().uuidString
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: refused("a note about a change"))
         }
+        noteHanded(all.count - doubtfulWritesShown, "note about a change that may not have reached Exchange", "notes about changes that may not have reached Exchange")
         doubtfulWritesShown = all.count
     }
 
@@ -283,27 +460,34 @@ final class DeletionNotifier: NSObject, ObservableObject {
     private func syncCopyNotices() {
         guard let center, let coordinator, isReady else { return }
         let open = permission == .allowed ? coordinator.copyChecks : []
-        let gone = copyNoticesShown.subtracting(open.map { Self.copyPrefix + $0.id })
+        let gone = copyNoticesShown.subtracting(open.map { NoticeId.copyPrefix + $0.id })
         if !gone.isEmpty {
             center.removeDeliveredNotifications(withIdentifiers: Array(gone))
             copyNoticesShown.subtract(gone)
+            noteWithdrawn(gone.count, "copies Exchange had not confirmed")
         }
-        let new = open.filter { !copyNoticesShown.contains(Self.copyPrefix + $0.id) }
+        let new = open.filter { !copyNoticesShown.contains(NoticeId.copyPrefix + $0.id) }
         for (offset, check) in new.enumerated() {
             let content = UNMutableNotificationContent()
             content.title = "Exchange has not confirmed a copy"
             content.subtitle = "\(check.shownTitle), \(check.when())"
             content.body = "It may be there all the same. Look at that day in Outlook, then answer under Settings, Sync."
-            content.threadIdentifier = Self.exchangeNotice
+            content.threadIdentifier = NoticeId.exchange
             if offset == 0 { content.sound = .default }
-            let id = Self.copyPrefix + check.id
+            let id = NoticeId.copyPrefix + check.id
             copyNoticesShown.insert(id)
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
-                guard error != nil else { return }
+                guard let text = error?.localizedDescription else { return }
                 // Tried again when the questions next change. The question stands in the Sync tab meanwhile.
-                Task { @MainActor in self?.copyNoticesShown.remove(id) }
+                Task { @MainActor in self?.copyPostFailed(id, text) }
             }
         }
+        noteHanded(new.count, "question about a copy Exchange has not confirmed", "questions about copies Exchange has not confirmed")
+    }
+
+    private func copyPostFailed(_ id: String, _ text: String) {
+        copyNoticesShown.remove(id)
+        coordinator?.logger.warning(NoticeAllowance.logPrefix + "macOS did not take a question about a copy: \(text). The question is under Settings, Sync.")
     }
 
     // MARK: - Answers
@@ -368,7 +552,9 @@ final class DeletionNotifier: NSObject, ObservableObject {
         content.subtitle = check.shownTitle
         content.body = problem + " The question is still open under Settings, Sync."
         content.threadIdentifier = Self.thread
-        center.add(UNNotificationRequest(identifier: Self.failurePrefix + check.id, content: content, trigger: nil), withCompletionHandler: nil)
+        center.add(UNNotificationRequest(identifier: NoticeId.failurePrefix + check.id, content: content, trigger: nil),
+                   withCompletionHandler: refused("the note that an answer was not carried out"))
+        noteHanded(1, "note that an answer was not carried out", "")
     }
 
     private func showSyncTab() async {
@@ -400,12 +586,33 @@ extension DeletionNotifier: UNUserNotificationCenterDelegate {
         Task { @MainActor in
             // A click on the note that an answer failed opens the tab; it is not a question itself.
             // The same goes for the notes about the Exchange account.
-            if id.hasPrefix(Self.failurePrefix) || id == Self.exchangeNotice || id.hasPrefix(Self.doubtfulPrefix) || id.hasPrefix(Self.copyPrefix) {
+            if id.hasPrefix(NoticeId.failurePrefix) || id == NoticeId.exchange || id.hasPrefix(NoticeId.doubtfulPrefix) || id.hasPrefix(NoticeId.copyPrefix)
+                || id.hasPrefix(NoticeId.testPrefix) {
                 if action == UNNotificationDefaultActionIdentifier { await self.showSyncTab() }
             } else {
                 await self.received(action: action, id: id, stamp: stamp)
             }
         }
+        completionHandler()
+    }
+}
+
+/// Answers macOS for the check that runs outside the app's normal start; see `DeletionNotifier.check`.
+private final class TestPresenter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked = false
+
+    var wasAsked: Bool { lock.withLock { asked } }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        lock.withLock { asked = true }
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// A click on the test while the check runs. There is nothing to open here.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
         completionHandler()
     }
 }

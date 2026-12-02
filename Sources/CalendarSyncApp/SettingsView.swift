@@ -612,12 +612,21 @@ struct SyncTab: View {
                 Text("With Ask me, the other event stays where it is, and the question appears at the top of this tab. A meeting with other people is never deleted.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Show a notification for every deleted event", isOn: coordinator.binding(\.notifyDeletions))
-                if coordinator.config.notifyDeletions, notifier.permission == .denied {
-                    Text("macOS does not let CalendarSync show notifications. Allow them under System Settings, Notifications, CalendarSync.")
-                        .font(.caption).foregroundStyle(.orange)
+                // What macOS makes of the app's notifications, as its own settings say. The app
+                // cannot see the screen, so this and the test below are how the user finds out.
+                // The warning also with the switch off: a question about a copy, and the note that
+                // the sync waits for Exchange, are notifications too.
+                if let advice = notifier.allowance?.advice, advice.isWarning {
+                    Text(advice.text).font(.caption).foregroundStyle(.orange)
                 } else {
-                    Text("Each deleted event gets a notification of its own with the same two answers. Its question stays at the top of this tab until it is answered.")
+                    Text(notifier.allowance?.advice.text
+                         ?? "Each deleted event gets a notification of its own with the same two answers. Its question stays at the top of this tab until it is answered.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                Button("Show a Test Notification") { Task { await notifier.showTest() } }
+                    .disabled(notifier.isTesting)
+                if let result = notifier.testResult {
+                    Text(result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Toggle("Double-check before deleting a copy (recommended)", isOn: coordinator.binding(\.sync.verifyDeletions))
                 Toggle("Remove stray copies whose original no longer exists", isOn: coordinator.binding(\.sync.cleanUpOrphans))

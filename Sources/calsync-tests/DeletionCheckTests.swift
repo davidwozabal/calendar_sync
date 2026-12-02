@@ -57,7 +57,7 @@ enum DeletionCheckTests {
         expectEqual(r.awaitingCheck, 1)
         expectEqual(r.checksAdded, 1)
         expect(r.changeSummary.contains("1 waiting for your check"), r.changeSummary)
-        expect(r.actions.contains { $0.hasPrefix("Ask before deleting \"Lecture\" on Google") }, "\(r.actions)")
+        expect(r.actions.contains { $0.hasPrefix("Ask before deleting \"Lecture\" @ 20") && $0.contains("Z on Google") }, "\(r.actions)")
         expectEqual(h.state.pendingDeletions.count, 1)
         let entry = try question(h.state)
         expectEqual(entry.kind, .originalGone)

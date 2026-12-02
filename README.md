@@ -171,7 +171,11 @@ merely slid out of the window, and stops with a warning when most synced events 
 the event really was deleted, the other one stays and a line appears at the top of the Sync tab, while
 the menu bar icon shows a minus sign. There you choose per event: delete the other one too, or keep
 it. Every such event also gets a notification of its own with the same two answers, once you have
-allowed notifications for CalendarSync; a switch in the same tab turns them off. A kept event stays in
+allowed notifications for CalendarSync; a switch in the same tab turns them off. Under that switch the
+tab says what macOS makes of the app's notifications, as System Settings has it: not answered yet,
+not allowed, not shown on the screen, shown for a few seconds or until you answer. **Show a Test
+Notification** shows one that asks nothing. A Focus, or sharing the screen, hides notifications until
+it ends, and no app can see that. A kept event stays in
 its calendar for good and is no longer synced, also when all copies are removed later. Nothing happens to it before you choose, and a question disappears by itself if the
 missing event comes back or the date has passed. A meeting with other people is never deleted, and
 an original that was only moved out of the synced days loses its copy without a question, because the
@@ -195,12 +199,31 @@ The app reads those notes:
   way. A preview goes ahead and says that a sync would wait.
 - The first new copy of a sync is written, and the next one waits until that first one carries the
   server's id. Only then do the others follow. If it does not arrive within 45 seconds, one more copy
-  is written, and after that none: whatever goes wrong with the account, at most two copies are left
-  on the Mac only. The others are made by a later sync, once one has arrived.
+  is written, and after that none: as long as no copy of a sync has arrived, at most two of its copies
+  are left on the Mac only. The others are made by a later sync, once one has arrived. Once one has
+  arrived the others follow at once, and an account that drops out just then can leave more of them
+  on the Mac. A look after the sync that still finds the account out sees that, and the app asks
+  about each of them.
 - After a sync that wrote into an Exchange calendar the app looks again, a few seconds later and a
   few more times over the next minutes. A new copy counts as arrived when it carries the server's id.
   Each look also asks macOS to go to the server, which is when Apple Calendar notes the ids.
-- A copy that still shows no id ten minutes after the account was seen at work may be at the server
+- About one new copy in ten never shows the id on the Mac that wrote it, although the server has it.
+  So the app remembers when it wrote a copy that it then saw with the id, within ten minutes and
+  with the account in reach: a sign that the account was sending around then. A copy that still
+  shows no id ten minutes after the account was seen at work counts as arrived when such a copy was
+  written into the same calendar after it, up to a minute later, because it was waiting to be sent
+  when that one went out. Which came first is kept to a fraction of a second, so this holds within
+  one second too. The app writes nothing on that ground. It only does not ask, and the log names the
+  copy in a warning. The rule is applied once, when the ten minutes are up, and never ends a question
+  that is already open. It does not hold for a copy that waited while the running app saw the
+  account out of reach, also while a sync waited for a copy to arrive, for a copy the app changed
+  while it waited, for a copy made again on your answer, for a copy that waited while the clock was
+  set back, or for a copy that was waiting when this version was installed. What the rule cannot
+  see is an account that stops in the middle of sending one batch and never sends the rest without
+  the app seeing it fail, and a server that refuses one event while it takes the others. Then a copy
+  is missing at work and the app does not know. A copy counted as arrived this way no longer holds
+  new copies back.
+- Any other copy without the id, such as a single new copy of a sync, may be at the server
   all the same. The app cannot tell, so it does nothing with that copy and asks you: the question
   stands at the top of **Settings, Sync** and comes as a notification. Look at that day in Outlook,
   not in Apple Calendar on the same Mac, which shows the copy either way. **It Is in Outlook** ends
@@ -257,7 +280,13 @@ open -W -n /Applications/CalendarSync.app --args --exchange-check ~/Desktop/cale
 
 With `--marks` in place of `--exchange-check` the file lists what Apple Calendar itself notes about the
 standing of the synced calendars and their events with their servers. Both only read, and neither
-needs an administrator.
+needs an administrator. With `--notify-check` the file says what macOS allows the app to show as
+notifications. Where they are allowed already, one test notification appears for a few seconds and
+is taken away again. This check never asks macOS for a permission and touches no calendar. The app
+also notes in its log, at the default level Info, those settings at every start and every
+notification it hands to macOS, and, also at the level Warning, every question or note that macOS
+refuses. These lines name no
+event, and their message, after the time and the level, begins with `Notifications:`.
 
 ## Limitations and known issues
 

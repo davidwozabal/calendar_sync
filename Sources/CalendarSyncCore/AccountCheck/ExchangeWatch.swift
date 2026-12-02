@@ -59,6 +59,12 @@ public enum CopyStanding: String, Equatable, Sendable {
 /// server has the event, and a missing id proves nothing. The app therefore never makes a copy
 /// again on its own finding. It asks the user; see `SyncState.copiesInDoubt`.
 ///
+/// On 1 December 2026 twenty-five copies were written, one first and the others four seconds
+/// later. The other Mac received all of them within a minute, and three never showed the id. With
+/// the one of 30 November that is four of forty-one, each of which would have been a question about
+/// a copy that was there. So a copy without the id is not asked about when a copy written after it,
+/// within a minute, was seen with the id soon after; see `NeighbourRule`.
+///
 /// The names of those notes are Apple's and can change with a macOS update. They were read on
 /// macOS 26.7 and 27.0. Where they are missing the app says so and does not guess.
 public struct ExchangeWatch: Sendable {
@@ -107,10 +113,15 @@ public struct ExchangeWatch: Sendable {
     public var step: TimeInterval = 1
     /// How long a new copy may take to reach the server before the app stops making more.
     public var copyPatience: TimeInterval = 45
+    /// While the app waits for a copy, a round of the account that has been out this long counts
+    /// as not coming back. Rounds come back within a second or two.
+    public var waitRoundPatience: TimeInterval = 8
     /// The app asks the user about a new copy that still shows no id from the server this long
     /// after the app first saw it waiting with the account at work. A look that finds the account
     /// out of reach starts that time over; see `SyncState.waitingSince`.
     public var doubtAfter: TimeInterval = 600
+    /// When a new copy without the server's id counts as arrived all the same.
+    public var neighbours = NeighbourRule()
 
     /// A round that came back this much before the asking still counts as an answer to it. The
     /// clocks are the same, but the two times are taken a moment apart.
@@ -230,7 +241,12 @@ public struct ExchangeWatch: Sendable {
 
     /// Waits until one of the events carries the server's id, asking macOS to go to its servers
     /// meanwhile. False if none does within `copyPatience`.
-    public func waitForAny(of eventIds: [String]) async -> Bool {
+    ///
+    /// Where `calendars` are given, it also reads what their accounts note after every asking, and
+    /// raises `outage` when they show the account failing. No look sees an account that fails
+    /// during this wait and works again by the next look, and a copy written just before may then
+    /// be one that never leaves this Mac.
+    public func waitForAny(of eventIds: [String], calendars: Set<String> = [], outage: OutageFlag? = nil) async -> Bool {
         guard !eventIds.isEmpty else { return false }
         let start = now()
         var asked: Date?
@@ -240,10 +256,111 @@ public struct ExchangeWatch: Sendable {
                 asked = now()
             }
             await sleep(2)
+            if let outage, let asked, !calendars.isEmpty, Self.failing(await accounts(calendars), asked: asked, now: now(), patience: waitRoundPatience) {
+                outage.raise()
+            }
             if await copies(eventIds).values.contains(.onServer) { return true }
             if now().timeIntervalSince(start) >= copyPatience { return false }
         }
     }
+
+    /// Whether the accounts' notes show the account failing since macOS was last asked at `asked`:
+    /// a round ended in an error, or no round has come back since the asking and one has been out
+    /// longer than `patience`, as `reach` counts a round that does not come back. A false alarm
+    /// writes nothing; the copies of that sync are then asked about if they show no id.
+    public static func failing(_ accounts: [AccountStanding], asked: Date, now: Date, patience: TimeInterval) -> Bool {
+        let since = asked.addingTimeInterval(-slack)
+        return accounts.contains { account in
+            guard account.offered else { return false }
+            if account.error != 0 { return true }
+            // A round that came back since the asking settles it, whatever the flag says.
+            guard account.isUnderWay, (account.lastEnd ?? .distantPast) < since else { return false }
+            if let start = account.lastStart, start > (account.lastEnd ?? .distantPast) {
+                return now.timeIntervalSince(start) > patience
+            }
+            // Only the flag says that a round is out: for as long as since the asking at most.
+            return account.isSyncing && now.timeIntervalSince(asked) > patience
+        }
+    }
+}
+
+/// When a new copy that shows no id from the server counts as arrived all the same.
+///
+/// macOS notes the id on most copies it has sent and leaves it off about one in ten. A copy written
+/// while the account was signed out never gets one either. So one copy alone cannot be told apart.
+/// A batch can: the app remembers when it wrote a copy that it then saw with the id, soon after and
+/// with the account in reach. That copy is a witness: the account was sending around then. A copy
+/// written before a witness, by up to `span`, was waiting to be sent when the witness went out,
+/// and went with it. When its time to show the id is up, it is not asked about.
+///
+/// The limits, each of which only ever leads to a question more:
+/// - Only a later witness counts, also within one second: the times are kept to a fraction of a
+///   second for this. A copy written after the last witness may be the first one written as the
+///   account dropped out. Two copies written at the very same instant count as written one after
+///   the other either way; on a real clock that does not happen.
+/// - The witness's id has to be seen within `seenWithin` of its writing. An id that turns up
+///   hours later says that the copy got there, not when.
+/// - A copy that waited while the app saw the account out of reach, that the app changed while it
+///   waited, that the app made again on the user's answer, or that waited while the clock was set
+///   back, is no witness and has none; see `SyncState.ownProofOnly`.
+/// - The rule is applied once, when a copy's time is up. A question that is open is answered by
+///   the copy's own id or by the user, never by a neighbour.
+///
+/// What it cannot rule out: an account that stops in the middle of sending one batch and does not
+/// send the rest later, unless the app sees it fail, and a server that refuses one event while it
+/// takes the others. In both cases a copy is missing at work and the app does not know. The rule
+/// never leads to anything being written, changed or deleted. A copy it counts as arrived is off
+/// the record, though, and so no longer holds new copies back; see `CreateGate`.
+public struct NeighbourRule: Equatable, Sendable {
+    /// How long after a copy its witness may have been written. It is longer than
+    /// `ExchangeWatch.copyPatience`, so that the second copy of a sync, which goes ahead when the
+    /// first has shown no id in that time, can still be the witness of the first.
+    public var span: TimeInterval
+    /// How soon after its writing a copy has to be seen with the server's id to be a witness.
+    public var seenWithin: TimeInterval
+    /// How long a witness is kept. A copy that waits longer than this is asked about.
+    public var keep: TimeInterval
+
+    public init(span: TimeInterval = 60, seenWithin: TimeInterval = 600, keep: TimeInterval = 7 * 86400) {
+        self.span = span
+        self.seenWithin = seenWithin
+        self.keep = keep
+    }
+
+    /// Whether a witness speaks for a copy written at `written`: one written at the same instant or
+    /// up to `span` later. Both times as precisely as they are known; see `SyncState.writeInstants`.
+    public func speaks(for written: Date, witnesses: [Date]) -> Bool {
+        witnesses.contains { witness in
+            let later = witness.timeIntervalSince(written)
+            return later >= 0 && later <= span
+        }
+    }
+
+    /// Whether a copy written at `written`, and seen with the server's id at `now`, is a witness.
+    public func isWitness(written: Date, seenAt now: Date) -> Bool {
+        let after = now.timeIntervalSince(written)
+        return after >= 0 && after <= seenWithin
+    }
+
+    /// Whether a witness is still of use at `now`. One from the future is not: the clock has been
+    /// set back since, and its time says nothing about copies written by the new clock.
+    public func keeps(_ witness: Date, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(witness)
+        return age >= 0 && age <= keep
+    }
+}
+
+/// Raised when the account was seen failing while a `CreateGate` waited for a copy to reach the
+/// server; see `ExchangeWatch.waitForAny`. Every new copy that waits is then settled by its own id
+/// or the user only; see `SyncState.noteOutOfReach`.
+public final class OutageFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+
+    public init() {}
+
+    public func raise() { lock.withLock { raised = true } }
+    public var isRaised: Bool { lock.withLock { raised } }
 }
 
 /// Lets new copies into a calendar a few at a time until one of them is seen to have reached the
@@ -255,7 +372,9 @@ public struct ExchangeWatch: Sendable {
 /// before, carries the server's id. If none does, one more may go, and then no more: however the
 /// account fails, at most `limit` copies are left on this Mac only. Copies the user is asked about
 /// count as well, so with `limit` questions open no new copy is made until one is answered. They
-/// never open the gate, whatever they show.
+/// never open the gate, whatever they show. A copy that counts as arrived by `NeighbourRule` is off
+/// the record and counts no longer. Should that rule be wrong about it, it is one more copy on
+/// this Mac only, beyond the limit.
 public final class CreateGate: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: [String]
@@ -264,6 +383,8 @@ public final class CreateGate: @unchecked Sendable {
     private var isShut = false
     private let limit: Int
     private let confirm: @Sendable ([String]) async -> Bool
+    /// Raised by `confirm` when it saw the account failing while it waited.
+    public let outage: OutageFlag
 
     /// - Parameters:
     ///   - waiting: new copies from earlier syncs that are not known to have reached the server.
@@ -273,10 +394,13 @@ public final class CreateGate: @unchecked Sendable {
     ///     whether the account sends now.
     ///   - limit: how many copies may be without the server's confirmation at once.
     ///   - confirm: waits a while for one of the given events to reach the server, and says whether one did.
-    public init(waiting: [String] = [], asked: [String] = [], limit: Int = 2, confirm: @escaping @Sendable ([String]) async -> Bool) {
+    ///   - outage: what `confirm` raises when it sees the account failing.
+    public init(waiting: [String] = [], asked: [String] = [], limit: Int = 2, outage: OutageFlag = OutageFlag(),
+                confirm: @escaping @Sendable ([String]) async -> Bool) {
         self.waiting = waiting
         self.asked = asked.filter { !waiting.contains($0) }
         self.limit = limit
+        self.outage = outage
         self.confirm = confirm
     }
 

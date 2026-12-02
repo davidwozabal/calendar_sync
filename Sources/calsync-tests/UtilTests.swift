@@ -48,9 +48,9 @@ enum UtilTests {
         func code(_ line: String) -> String { String(line.drop { $0 != "#" }.prefix(7)) }
         expectEqual(code(masked).count, 7)
         // The same title gives the same code in every kind of line, another title another code.
-        let ask = SyncReport.withoutTitle("Ask before deleting \"Team meeting\" on Family (its original was deleted)")
-        expectEqual(ask, "Ask before deleting \(code(masked)) on Family (its original was deleted)")
-        expect(code(SyncReport.withoutTitle("Ask before deleting \"Team meetings\" on Family (its original was deleted)")) != code(masked))
+        let ask = SyncReport.withoutTitle("Ask before deleting \"Team meeting\" @ 2026-11-12T09:00:00Z on Family (its original was deleted)")
+        expectEqual(ask, "Ask before deleting \(code(masked)) @ 2026-11-12T09:00:00Z on Family (its original was deleted)")
+        expect(code(SyncReport.withoutTitle("Ask before deleting \"Team meetings\" @ 2026-11-12T09:00:00Z on Family (its original was deleted)")) != code(masked))
         // A title may hold quotes and the words that follow a title elsewhere.
         let tricky = SyncReport.withoutTitle("Update copy of \"Call \"Bob\" @ noon on Monday\" @ 2026-11-12T09:00:00Z [X…] on Family (origin changed)")
         expect(tricky.hasPrefix("Update copy of #") && tricky.hasSuffix(" @ 2026-11-12T09:00:00Z [X…] on Family (origin changed)"), tricky)

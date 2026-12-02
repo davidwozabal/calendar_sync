@@ -222,7 +222,7 @@ public extension EventKitDiagnostics {
     static let sourceNames = ["syncs", "isSyncing", "lastSyncStartDate", "lastSyncEndDate", "lastSyncError", "lastSyncErrorUserInfo", "syncError", "sourceError", "sourceOrEventError"]
     static let calendarNames = ["isSyncing", "lastSyncStartDate", "lastSyncEndDate", "lastSyncError", "lastSyncErrorUserInfo", "syncError", "calendarError", "syncToken", "externalID", "externalModificationTag"]
     /// More names of an event, which the report counts next to those of `ServerMarks`.
-    static let moreEventNames = ["externalData", "externalScheduleID", "externalTrackingStatus"]
+    static let moreEventNames = ["externalData", "externalScheduleID", "externalTrackingStatus", "externalURI", "externalURL"]
 
     /// The names an object offers that sound like its standing with a server. Names only: nothing
     /// is called. This shows where to look on a version of macOS that lacks the usual names.

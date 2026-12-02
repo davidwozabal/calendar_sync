@@ -139,6 +139,28 @@ public enum CopyAnswer: String, Codable, Sendable {
     case makeAgain
 }
 
+/// A new copy the app wrote and then saw with the server's id, soon after and with the account in
+/// reach: a sign that the account was sending around that time; see `NeighbourRule`. Nothing of the
+/// event is kept, only the side it went into and when it was written.
+public struct ArrivalWitness: Codable, Hashable, Sendable {
+    /// The side whose calendar the copy went into.
+    public var side: Side
+    /// When the app wrote it, to the second.
+    public var written: Date
+    /// The same to a fraction of a second, which tells it apart from the copies written in the same
+    /// second. Nil only where it was not known.
+    public var instant: Double?
+
+    public init(side: Side, written: Date, instant: Double? = nil) {
+        self.side = side
+        self.written = written
+        self.instant = instant
+    }
+
+    /// When it was written, as precisely as is known.
+    public var writtenAt: Date { instant.map(Date.init(timeIntervalSince1970:)) ?? written }
+}
+
 /// A change to one of the user's own events, or a deletion, in a calendar whose account the app
 /// watches; see `ExchangeWatch`. Unlike a copy it cannot be made again. If it turns out that it
 /// may not have left this Mac, all the app can do is say so.
@@ -197,6 +219,32 @@ public struct SyncState: Codable, Sendable {
     /// Copies the user did not find in Outlook and told the app to make again, by the key of their
     /// original, with the reason the question had. Only the user's answer puts a copy here.
     public var remakesApproved: [String: CopyDoubt] = [:]
+    /// New copies that wait and that no neighbouring copy can settle, by the key of their
+    /// original. Such a copy has no witness and is none; see `NeighbourRule`. It is settled like
+    /// any copy before this rule: by its own id from the server, by the user's answer, or by
+    /// leaving the calendar or the records. One of these holds for it: the account was seen out of
+    /// reach while it waited, by a look or while a sync waited for a copy to arrive, so it may be a
+    /// copy written just as the account dropped out. Or the app changed it while it waited, so the
+    /// time on record is no longer the time it was made. Or the app made it again because the user
+    /// did not find the earlier one in Outlook. Or the clock was set back while it waited. Or an
+    /// earlier build of the app wrote it, which did not record what the looks found. The mark goes
+    /// when the copy stops waiting: it shows the id, or it becomes a question.
+    public var ownProofOnly: Set<String> = []
+    /// The new copies of this pair that were seen with the server's id soon after they were
+    /// written; see `ArrivalWitness`. Pairs that write into the same calendar read each other's.
+    public var witnesses: [ArrivalWitness] = []
+    /// When each new copy that waits was written, to a fraction of a second, by the key of its
+    /// original. `unconfirmedCopies` has the second only, and which of two copies written in the
+    /// same second came first is what `NeighbourRule` goes by.
+    public var writeInstants: [String: Double] = [:]
+    /// Originals whose copy the user told the app to make again, and whose new copy has not been
+    /// written yet, with the original's start. The old copy is gone by then, and the pair with it,
+    /// so nothing else on record says that the next copy of this original is one the user once did
+    /// not find. Whichever run writes it, it is settled by its own id or the user only; see
+    /// `ownProofOnly`. Kept under every id the original went by when the old copy was deleted, and
+    /// dropped with the pairs of its days by `prune`. Should the original get yet another id
+    /// before its copy is written, the note does not reach that copy.
+    public var remakesUnwritten: [String: Date] = [:]
     /// Other writes into such a calendar that are not known to have reached the server yet.
     public var unconfirmedWrites: [UnconfirmedWrite] = []
 
@@ -227,6 +275,21 @@ public struct SyncState: Codable, Sendable {
         waitingSince = try c.decodeIfPresent([String: Date].self, forKey: .waitingSince) ?? waitingSince
         copiesInDoubt = try c.decodeIfPresent([String: CopyDoubt].self, forKey: .copiesInDoubt) ?? copiesInDoubt
         remakesApproved = try c.decodeIfPresent([String: CopyDoubt].self, forKey: .remakesApproved) ?? remakesApproved
+        ownProofOnly = try c.decodeIfPresent(Set<String>.self, forKey: .ownProofOnly) ?? ownProofOnly
+        witnesses = try c.decodeIfPresent([ArrivalWitness].self, forKey: .witnesses) ?? witnesses
+        writeInstants = try c.decodeIfPresent([String: Double].self, forKey: .writeInstants) ?? writeInstants
+        // A test build kept these as a plain list. Read so, they are kept until used up.
+        if let dated = try? c.decodeIfPresent([String: Date].self, forKey: .remakesUnwritten) {
+            remakesUnwritten = dated
+        } else if let keys = try? c.decodeIfPresent([String].self, forKey: .remakesUnwritten) {
+            remakesUnwritten = Dictionary(keys.map { ($0, Date.distantFuture) }, uniquingKeysWith: { first, _ in first })
+        }
+        // A file from a build that kept no witnesses. That build did not record either what its
+        // looks found while a copy waited, so none of the copies that wait in it can have a
+        // witness. The user is asked about them as before.
+        if !c.contains(.witnesses) {
+            ownProofOnly.formUnion(unconfirmedCreates.filter { unconfirmedCopies[$0] != nil })
+        }
         // Earlier builds marked a copy to be made again by themselves: one without the server's id,
         // or one whose change was written as the account failed. That is the user's decision now,
         // so what such a build marked becomes a question. Which of the two it was is not recorded,
@@ -325,11 +388,14 @@ public struct SyncState: Codable, Sendable {
         if let time = waitingSince.removeValue(forKey: oldKey) { waitingSince[newKey] = time }
         if let doubt = copiesInDoubt.removeValue(forKey: oldKey) { copiesInDoubt[newKey] = doubt }
         if let doubt = remakesApproved.removeValue(forKey: oldKey) { remakesApproved[newKey] = doubt }
+        if ownProofOnly.remove(oldKey) != nil { ownProofOnly.insert(newKey) }
+        if let instant = writeInstants.removeValue(forKey: oldKey) { writeInstants[newKey] = instant }
     }
 
     /// Drops what is recorded about copies whose pair no longer exists.
     public mutating func dropRecordsOfForgottenPairs() {
-        guard !unconfirmedCopies.isEmpty || !copiesInDoubt.isEmpty || !remakesApproved.isEmpty || !unconfirmedCreates.isEmpty || !waitingSince.isEmpty else { return }
+        guard !unconfirmedCopies.isEmpty || !copiesInDoubt.isEmpty || !remakesApproved.isEmpty || !unconfirmedCreates.isEmpty || !waitingSince.isEmpty
+            || !ownProofOnly.isEmpty else { return }
         let keys = Set(mappings.map(\.originKey))
         unconfirmedCopies = unconfirmedCopies.filter { keys.contains($0.key) }
         copiesInDoubt = copiesInDoubt.filter { keys.contains($0.key) }
@@ -337,15 +403,57 @@ public struct SyncState: Codable, Sendable {
         // The two that say more about an unconfirmed copy go with it.
         unconfirmedCreates = unconfirmedCreates.filter { unconfirmedCopies[$0] != nil }
         waitingSince = waitingSince.filter { unconfirmedCopies[$0.key] != nil }
+        writeInstants = writeInstants.filter { unconfirmedCopies[$0.key] != nil }
+        // `remakesUnwritten` stays: its pair is gone by design, until the new copy is written.
+        dropSettledProofMarks()
+    }
+
+    /// A copy leaves `ownProofOnly` once it no longer waits. Returns whether any did.
+    @discardableResult
+    private mutating func dropSettledProofMarks() -> Bool {
+        guard !ownProofOnly.isEmpty else { return false }
+        let before = ownProofOnly.count
+        ownProofOnly = ownProofOnly.filter { unconfirmedCopies[$0] != nil && unconfirmedCreates.contains($0) }
+        return ownProofOnly.count != before
     }
 
     /// Records that a copy was written into a watched calendar at `time`, by the key of its original.
-    public mutating func noteUnconfirmedCopy(_ key: String, at time: Date, isNew: Bool) {
+    /// `instant` is the same time to a fraction of a second, for a new copy; see `writeInstants`.
+    public mutating func noteUnconfirmedCopy(_ key: String, at time: Date, isNew: Bool, instant: Date? = nil) {
+        // A new copy that still waits and is changed now: the time on record becomes that of the
+        // change, and macOS may send the copy only because of it. It is no witness from here on
+        // and has none.
+        let changedWhileWaiting = !isNew && unconfirmedCopies[key] != nil && unconfirmedCreates.contains(key)
         unconfirmedCopies[key] = time
         if isNew {
             unconfirmedCreates.insert(key)
             waitingSince.removeValue(forKey: key)
+            writeInstants[key] = (instant ?? time).timeIntervalSince1970
+            // A new event, which has waited through nothing yet.
+            ownProofOnly.remove(key)
+        } else if changedWhileWaiting {
+            ownProofOnly.insert(key)
         }
+    }
+
+    /// The new copy of the original `key`, if it waits, is settled by its own id or the user only.
+    /// For a copy the app made again because the user did not find the earlier one in Outlook.
+    public mutating func settleByOwnProofOnly(_ key: String) {
+        if unconfirmedCopies[key] != nil, unconfirmedCreates.contains(key) { ownProofOnly.insert(key) }
+    }
+
+    /// A look found the account out of reach. Every new copy that waits may be one written just as
+    /// the account dropped out, so from here on only its own id or the user settles it, and the
+    /// time a copy has to show the id starts over when the account is back. This is what
+    /// `settleUnconfirmed` does on such a look, for a look that settles nothing. Returns whether
+    /// anything changed.
+    @discardableResult
+    public mutating func noteOutOfReach() -> Bool {
+        let before = ownProofOnly.count
+        ownProofOnly.formUnion(unconfirmedCreates.filter { unconfirmedCopies[$0] != nil })
+        let ran = !waitingSince.isEmpty
+        waitingSince = [:]
+        return ran || ownProofOnly.count != before
     }
 
     /// Drops the record of an unconfirmed copy: it has arrived, or it is given up.
@@ -353,6 +461,48 @@ public struct SyncState: Codable, Sendable {
         unconfirmedCopies.removeValue(forKey: key)
         unconfirmedCreates.remove(key)
         waitingSince.removeValue(forKey: key)
+        writeInstants.removeValue(forKey: key)
+    }
+
+    /// When the new copy of `key` that waits was written, as precisely as is on record.
+    func writtenAt(_ key: String, second: Date) -> Date {
+        writeInstants[key].map(Date.init(timeIntervalSince1970:)) ?? second
+    }
+
+    /// Whether a time on record lies after `now`: the clock has been set back since it was taken.
+    public func isAhead(of now: Date) -> Bool {
+        let limit = now.addingTimeInterval(1)
+        return witnesses.contains { $0.writtenAt > limit } || unconfirmedCopies.values.contains { $0 > limit }
+            || writeInstants.values.contains { $0 > limit.timeIntervalSince1970 } || waitingSince.values.contains { $0 > limit }
+            || unconfirmedWrites.contains { $0.time > limit }
+    }
+
+    /// The clock has been set back, so the times on record no longer say what came first. Every
+    /// witness goes, and every new copy that waits is settled by its own id or the user only, with
+    /// its time to show the id started over. A time of a write that lies after `now` becomes
+    /// `now`: the write was made before now, whatever the clock said then, so a round of the
+    /// account from here on still comes after it. Then nothing lies ahead any more, and this is
+    /// done once. Returns whether anything changed.
+    @discardableResult
+    public mutating func forgetTimesAfterClockChange(now: Date) -> Bool {
+        let had = !witnesses.isEmpty
+        witnesses = []
+        let second = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
+        var moved = false
+        for (key, time) in unconfirmedCopies where time > second {
+            unconfirmedCopies[key] = second
+            moved = true
+        }
+        for (key, instant) in writeInstants where instant > now.timeIntervalSince1970 {
+            writeInstants[key] = now.timeIntervalSince1970
+            moved = true
+        }
+        for index in unconfirmedWrites.indices where unconfirmedWrites[index].time > second {
+            unconfirmedWrites[index].time = second
+            moved = true
+        }
+        let marked = noteOutOfReach()
+        return had || moved || marked
     }
 
     /// The copies on `side` that wait for their confirmation, by event id.
@@ -387,6 +537,7 @@ public struct SyncState: Codable, Sendable {
         guard let doubt = copiesInDoubt.removeValue(forKey: key) else { return false }
         forgetUnconfirmedCopy(key)
         if answer == .makeAgain { remakesApproved[key] = doubt }
+        dropSettledProofMarks()
         return true
     }
 
@@ -421,6 +572,10 @@ public struct SyncState: Codable, Sendable {
         /// Copies newly put to the user: they show no id from the server, or a change to them is
         /// not confirmed.
         public var inDoubt = 0
+        /// The originals of the copies that show no id from the server and are not asked about,
+        /// because a copy written after them, within a minute, was seen with the id; see `NeighbourRule`.
+        public var spokenForKeys: [String] = []
+        public var spokenFor: Int { spokenForKeys.count }
         /// Other writes that may not have left this Mac, as the log worded them.
         public var doubtfulWrites: [String] = []
         /// Something else changed that is worth saving: the clock of a waiting copy was started or
@@ -429,7 +584,7 @@ public struct SyncState: Codable, Sendable {
 
         public init() {}
 
-        public var changedSomething: Bool { confirmed > 0 || inDoubt > 0 || !doubtfulWrites.isEmpty || noted }
+        public var changedSomething: Bool { confirmed > 0 || inDoubt > 0 || spokenFor > 0 || !doubtfulWrites.isEmpty || noted }
     }
 
     /// Goes through the writes that wait for their confirmation; see `ExchangeWatch.delivery`.
@@ -438,17 +593,24 @@ public struct SyncState: Codable, Sendable {
     ///   - standing: how the copy of a pair stands with its server, or nil if that was not looked up.
     ///   - accounts: the accounts of the watched calendars, as they stand now.
     ///   - reached: whether those accounts reach their server now.
+    ///   - rule: when a new copy without the server's id counts as arrived all the same.
+    ///   - otherWitnesses: for each side, when other pairs wrote the witnesses they keep for the
+    ///     calendar of that side. This pair's own are read from `witnesses`.
     public mutating func settleUnconfirmed(standing: (Mapping) -> CopyStanding?, accounts: [AccountStanding], reached: Bool,
-                                           now: Date, doubtAfter: TimeInterval) -> Settlement {
+                                           now: Date, doubtAfter: TimeInterval, rule: NeighbourRule = NeighbourRule(),
+                                           otherWitnesses: [Side: [Date]] = [:]) -> Settlement {
         var result = Settlement()
         let pairs = Dictionary(mappings.map { ($0.originKey, $0) }, uniquingKeysWith: { first, _ in first })
+        // The witnesses as earlier looks left them. One found by this look speaks from the next
+        // look on, so that the outcome does not hang on the order the copies are gone through.
+        let witnessesBefore = witnessTimes(at: now, rule: rule).merging(otherWitnesses) { $0 + $1 }
         // A copy the user is asked about, or told the app to make again, because it showed no id
         // may show the id after all. Then it has arrived: the question is over, and nothing is
         // made again. That holds for this kind of doubt only. Where a change to the copy is in
         // doubt, an id says that the server has the copy, not that it has the change, so only the
         // user's answer ends that question. A copy in doubt that is gone from the calendar leaves
         // nothing to ask about. One that is to be made again and is gone is still made again, by
-        // the next sync.
+        // the next sync. A question that is open never ends on the word of a neighbouring copy.
         for key in Set(copiesInDoubt.keys).union(remakesApproved.keys).sorted() {
             switch pairs[key].flatMap(standing) {
             case .onServer?:
@@ -464,8 +626,10 @@ public struct SyncState: Codable, Sendable {
             }
         }
         for (key, time) in unconfirmedCopies.sorted(by: { $0.key < $1.key }) {
-            let found = pairs[key].flatMap(standing)
-            let kind: ExchangeWatch.Kind = unconfirmedCreates.contains(key) ? .newCopy : .changedCopy
+            let pair = pairs[key]
+            let found = pair.flatMap(standing)
+            let isNew = unconfirmedCreates.contains(key)
+            let kind: ExchangeWatch.Kind = isNew ? .newCopy : .changedCopy
             // Gone from the calendar: there is nothing left to confirm. Whether the user deleted it
             // is for the next sync to deal with, which asks before it does anything. It is not
             // counted as arrived, and it is no reason to ask whether it arrived.
@@ -485,9 +649,21 @@ public struct SyncState: Codable, Sendable {
                     result.noted = true
                 }
             }
+            // A new copy that waits while the account is out of reach may be one written just as
+            // it dropped out. From here on only its own id or the user can settle it, and it is
+            // no witness for others; see `ownProofOnly`.
+            if !reached, isNew, found != .onServer, ownProofOnly.insert(key).inserted { result.noted = true }
             switch ExchangeWatch.delivery(of: kind, written: time, standing: found, accounts: accounts, reached: reached,
                                           waitingSince: waitingSince[key], now: now, doubtAfter: doubtAfter) {
             case .sent:
+                // Seen with its own id, soon after it was written and with the account in reach:
+                // the account was sending at that time, which may spare the question about a copy
+                // written just before; see `NeighbourRule`.
+                if isNew, found == .onServer, reached, !ownProofOnly.contains(key), let side = pair?.copySide,
+                   rule.isWitness(written: time, seenAt: now) {
+                    let witness = ArrivalWitness(side: side, written: time, instant: writtenAt(key, second: time).timeIntervalSince1970)
+                    if !witnesses.contains(witness) { witnesses.append(witness) }
+                }
                 forgetUnconfirmedCopy(key)
                 result.confirmed += 1
             case .doubtful:
@@ -497,10 +673,12 @@ public struct SyncState: Codable, Sendable {
                 // id, and an id that shows up later would not speak for the change. In both cases
                 // the app does not make the copy again by itself: the user is asked. One the user
                 // has answered already is not asked about a second time.
+                let doubt: CopyDoubt = kind == .newCopy && found == .notYet ? .noId : .change
+                let spared = doubt == .noId && !ownProofOnly.contains(key)
+                    && (pair?.copySide).map { rule.speaks(for: writtenAt(key, second: time), witnesses: witnessesBefore[$0] ?? []) } ?? false
                 forgetUnconfirmedCopy(key)
                 // The record is gone from here on, whatever follows, and that has to be saved.
                 result.noted = true
-                let doubt: CopyDoubt = kind == .newCopy && found == .notYet ? .noId : .change
                 if let approved = remakesApproved[key] {
                     // The user's word stands. Like a question, it must not be called off by the id
                     // once a change is in doubt too.
@@ -508,6 +686,10 @@ public struct SyncState: Codable, Sendable {
                 } else if let asked = copiesInDoubt[key] {
                     // A question that would end by itself must not, once a change is in doubt too.
                     if asked == .noId, doubt == .change { copiesInDoubt[key] = .change }
+                } else if spared {
+                    // A copy written after it, within a minute, was seen with the server's id, so the
+                    // account was sending when this one waited to be sent. It is not asked about.
+                    result.spokenForKeys.append(key)
                 } else {
                     copiesInDoubt[key] = doubt
                     result.inDoubt += 1
@@ -526,6 +708,66 @@ public struct SyncState: Codable, Sendable {
             }
         }
         unconfirmedWrites = open
+        if dropSettledProofMarks() { result.noted = true }
+        if dropOldWitnesses(at: now, rule: rule) { result.noted = true }
+        return result
+    }
+
+    /// When this pair's witnesses were written, by side, those still of use at `now`.
+    public func witnessTimes(at now: Date, rule: NeighbourRule) -> [Side: [Date]] {
+        var result: [Side: [Date]] = [:]
+        for witness in witnesses where rule.keeps(witness.written, at: now) { result[witness.side, default: []].append(witness.writtenAt) }
+        return result
+    }
+
+    /// Drops the witnesses that are of no use any more. Returns whether any went.
+    @discardableResult
+    public mutating func dropOldWitnesses(at now: Date, rule: NeighbourRule) -> Bool {
+        guard !witnesses.isEmpty else { return false }
+        let before = witnesses.count
+        witnesses = witnesses.filter { rule.keeps($0.written, at: now) }
+        return witnesses.count != before
+    }
+
+    /// How the new copies that wait without the server's id stand, for a report.
+    public struct WaitingWithoutId: Equatable, Sendable {
+        /// New copies that wait and show no id from the server.
+        public var waiting = 0
+        /// Of them, those with a witness: a copy written after them, within a minute, that was seen
+        /// with the id. They are not asked about when their time is up with the account in reach.
+        public var withWitness = 0
+        /// Of them, those that only their own id or the user's answer settles; see `ownProofOnly`.
+        public var ownProofOnly = 0
+        /// New copies the user is asked about because they show no id.
+        public var asked = 0
+
+        public init(waiting: Int = 0, withWitness: Int = 0, ownProofOnly: Int = 0, asked: Int = 0) {
+            self.waiting = waiting
+            self.withWitness = withWitness
+            self.ownProofOnly = ownProofOnly
+            self.asked = asked
+        }
+    }
+
+    /// Counts the new copies on `sides` that show no id from the server. Reads only, and decides
+    /// nothing: `settleUnconfirmed` does that, by the same conditions.
+    public func waitingWithoutId(standing: (Mapping) -> CopyStanding?, on sides: Set<Side>, now: Date, rule: NeighbourRule,
+                                 otherWitnesses: [Side: [Date]] = [:]) -> WaitingWithoutId {
+        var result = WaitingWithoutId()
+        let known = witnessTimes(at: now, rule: rule).merging(otherWitnesses) { $0 + $1 }
+        for pair in mappings where sides.contains(pair.copySide) && standing(pair) == .notYet {
+            let key = pair.originKey
+            if let written = unconfirmedCopies[key], unconfirmedCreates.contains(key) {
+                result.waiting += 1
+                if ownProofOnly.contains(key) {
+                    result.ownProofOnly += 1
+                } else if rule.speaks(for: writtenAt(key, second: written), witnesses: known[pair.copySide] ?? []) {
+                    result.withWitness += 1
+                }
+            } else if copiesInDoubt[key] == .noId {
+                result.asked += 1
+            }
+        }
         return result
     }
 
@@ -541,6 +783,7 @@ public struct SyncState: Codable, Sendable {
         pendingDeletions.removeAll { $0.time.startInstant < before }
         keptCopies = keptCopies.filter { $0.value >= before }
         keptLinks = keptLinks.filter { $0.value >= before }
+        remakesUnwritten = remakesUnwritten.filter { $0.value >= before }
         dropRecordsOfForgottenPairs()
     }
 }

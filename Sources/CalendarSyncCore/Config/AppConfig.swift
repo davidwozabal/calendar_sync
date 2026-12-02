@@ -151,7 +151,8 @@ public struct LinkedCalendar: Codable, Equatable, Sendable, Identifiable {
         var base = String(name.lowercased().unicodeScalars.filter { $0 >= "a" && $0 <= "z" }.map(Character.init).prefix(12))
         if base.isEmpty { base = "calendar" }
         var id = base
-        while taken.contains(id) { id += "x" }
+        // Not one of the words that begin the ids of the app's other notifications; see `NoticeId`.
+        while taken.contains(id) || NoticeId.reservedPairIds.contains(id) { id += "x" }
         return id
     }
 }

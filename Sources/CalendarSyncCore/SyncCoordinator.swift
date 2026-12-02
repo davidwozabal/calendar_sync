@@ -100,6 +100,12 @@ public final class SyncCoordinator: ObservableObject {
     /// of these times. Every look asks macOS to go to its server, which is also when it notes the
     /// server's id on a copy that has arrived. Empty for no further looks.
     public var followUpDelays: [TimeInterval] = [20, 60, 180]
+    /// True where the app was started only to report, as for a preview file. The app proper may
+    /// be running beside it, and two processes must not write the same records. So such a start
+    /// reads them and never writes them: its syncs are previews, and its looks settle nothing and
+    /// note nothing; see `noteOutOfReach`. What it sees of the account is not kept either, so only
+    /// the looks of the app proper count for `SyncState.ownProofOnly`.
+    public var observesOnly = false
 
     private let tokenStorage: TokenStorage
     private var microsoftSession: OAuthSession?
@@ -512,7 +518,13 @@ public final class SyncCoordinator: ObservableObject {
         let watch = exchangeWatch
         var gates: [String: CreateGate] = [:]
         for id in watched {
-            gates[id] = CreateGate(waiting: waiting[id] ?? [], asked: asked[id] ?? [], confirm: { await watch.waitForAny(of: $0) })
+            // The wait also watches the account; see `ExchangeWatch.waitForAny`.
+            let outage = OutageFlag()
+            gates[id] = CreateGate(waiting: waiting[id] ?? [], asked: asked[id] ?? [], outage: outage, confirm: { [weak self] ids in
+                let arrived = await watch.waitForAny(of: ids, calendars: [id], outage: outage)
+                if outage.isRaised { await self?.noteOutageInWait() }
+                return arrived
+            })
         }
         return gates
     }
@@ -528,6 +540,9 @@ public final class SyncCoordinator: ObservableObject {
         var inDoubt = 0
         /// Earlier writes now known to have arrived.
         var confirmed = 0
+        /// Copies without the server's id that are not asked about, because a copy written after
+        /// them, within a minute, was seen with it, as the log names them.
+        var spokenFor: [String] = []
 
         func hold(_ purpose: ExchangeGate.Purpose) -> String? {
             watched.isEmpty ? nil : ExchangeGate.holdMessage(for: reach, purpose: purpose)
@@ -562,16 +577,57 @@ public final class SyncCoordinator: ObservableObject {
             }
         }
         exchangeStatus = status
-        if settling { await settle(with: look, into: &result) }
+        if settling {
+            await settle(with: look, into: &result)
+        } else if !look.reach.isReached {
+            noteOutOfReach()
+        }
         return result
     }
 
+    /// Whether this sync has noted that the account failed while it waited for a copy.
+    private var outageInWaitNoted = false
+
+    /// The account failed while the sync waited for a copy to arrive; see `ExchangeWatch.waitForAny`.
+    /// Called when that wait is over, before another copy is written. Every pair's records are
+    /// marked then, so that it holds should the app quit before the sync is over: those of the
+    /// pairs that ran before, those of the pair that runs now, and those of the pairs still to
+    /// come, which read their records when they start. The pair that runs now marks its own
+    /// records in memory as well, so the file it saves next says the same. Marked again at every
+    /// such wait, for the copies written since; the log says it once.
+    private func noteOutageInWait() {
+        if !outageInWaitNoted {
+            outageInWaitNoted = true
+            logger.warning(Self.outageInWaitMessage)
+        }
+        noteOutOfReach()
+    }
+
+    /// A look that settles nothing found the account out of reach. The copies that wait are marked
+    /// all the same, as a settling look would mark them; see `SyncState.noteOutOfReach`. Not where
+    /// the app was started only to report: the app proper may be running beside it, and two
+    /// processes must not write the same records.
+    private func noteOutOfReach() {
+        guard !observesOnly else { return }
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            guard var state = try? pair.store.load(), state.noteOutOfReach() else { continue }
+            do {
+                try pair.store.save(state)
+            } catch {
+                logger.error("Could not save state: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func settle(with look: ExchangeWatch.Look, into result: inout ExchangeLook) async {
-        var open: [(store: SyncStateStore, state: SyncState)] = []
+        // Only the app proper keeps the records; see `observesOnly`.
+        guard !observesOnly else { return }
+        forgetTimesIfClockWentBack(exchangeWatch.now())
+        var open: [(store: SyncStateStore, calendars: [Side: String], state: SyncState)] = []
         var ids: [String] = []
         for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
             guard let state = try? pair.store.load(), state.hasWritesToSettle else { continue }
-            open.append((pair.store, state))
+            open.append((pair.store, pair.calendars, state))
             // Also the copies the user is asked about or told the app to make again: one that
             // shows the server's id after all has arrived, and the matter is closed.
             for (side, id) in pair.calendars where result.watched.contains(id) {
@@ -583,11 +639,15 @@ public final class SyncCoordinator: ObservableObject {
         let standing = ids.isEmpty ? [:] : await exchangeWatch.copies(ids)
         let now = exchangeWatch.now()
         let past = copyDoubtCutoff
-        for (store, loaded) in open {
+        let rule = exchangeWatch.neighbours
+        // What earlier looks left as proof that the account was sending; see `NeighbourRule`.
+        let seen = witnesses(at: now)
+        for (store, calendars, loaded) in open {
             var state = loaded
             let askedBefore = Set(state.copiesInDoubt.keys)
             let outcome = state.settleUnconfirmed(standing: { standing[$0.copyId] }, accounts: look.accounts, reached: look.reach.isReached,
-                                                  now: now, doubtAfter: exchangeWatch.doubtAfter)
+                                                  now: now, doubtAfter: exchangeWatch.doubtAfter, rule: rule,
+                                                  otherWitnesses: Self.witnesses(seen, for: calendars, of: store, watched: result.watched))
             // After the settling, so that a question raised just now about an event that has left
             // the synced days does not stand for one sync, counted and never shown.
             let dropped = state.dropCopyDoubts(before: past)
@@ -599,12 +659,23 @@ public final class SyncCoordinator: ObservableObject {
                 continue
             }
             result.confirmed += outcome.confirmed
+            // Named one by one, so that the log can answer later for what was taken as arrived.
+            for key in outcome.spokenForKeys {
+                guard let pair = state.mappings.first(where: { $0.originKey == key }) else { continue }
+                result.spokenFor.append("\"\(pair.originTitle)\", which starts \(ISO8601.string(pair.originStart))")
+            }
             // Only the questions that stand after this look are spoken of.
             result.inDoubt += Set(state.copiesInDoubt.keys).subtracting(askedBefore).count
             result.doubtfulWrites += outcome.doubtfulWrites
         }
         if !result.doubtfulWrites.isEmpty { doubtfulWrites += result.doubtfulWrites }
         if result.confirmed > 0 { logger.info("\(result.confirmed) earlier writes into an Exchange calendar have reached the server") }
+        if !result.spokenFor.isEmpty {
+            // A warning, so that it stays in the log at every level but Error: it is the only
+            // trace of a copy that was taken as arrived without its own proof.
+            logger.warning(Self.neighbourMessage(result.spokenFor.count))
+            for copy in result.spokenFor { logger.warning("\(Self.neighbourNote) \(copy)") }
+        }
         if result.inDoubt > 0 {
             logger.warning(Self.doubtMessage(result.inDoubt))
         }
@@ -623,6 +694,100 @@ public final class SyncCoordinator: ObservableObject {
         }
         return issues
     }
+
+    /// A time on record lies after `now`: the clock has been set back. Then no time on record says
+    /// what came first, in any pair, so every pair forgets its witnesses, and its new copies that
+    /// wait are settled by their own id or the user only; see `SyncState.forgetTimesAfterClockChange`.
+    private func forgetTimesIfClockWentBack(_ now: Date) {
+        var states: [(store: SyncStateStore, state: SyncState)] = []
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            if let state = try? pair.store.load() { states.append((pair.store, state)) }
+        }
+        guard states.contains(where: { $0.state.isAhead(of: now) }) else { return }
+        logger.warning(Self.clockMessage)
+        for (store, loaded) in states {
+            var state = loaded
+            guard state.forgetTimesAfterClockChange(now: now) else { continue }
+            do {
+                try store.save(state)
+            } catch {
+                logger.error("Could not save state: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// What the log says when the clock was set back.
+    public nonisolated static let clockMessage = "The clock is behind times the app has on record. A new copy that shows no id from Exchange is asked about after its time, whatever other copies show."
+
+    /// What the log says when the account failed while a sync waited for a copy to arrive.
+    public nonisolated static let outageInWaitMessage = "The Exchange account failed while the sync waited for a new copy to reach the server. A new copy that shows no id from Exchange is asked about after its time, whatever other copies show."
+
+    /// The witnesses every pair keeps, by the calendar they were written into and the file of the
+    /// pair that keeps them; see `NeighbourRule`. Read from the records as they are saved.
+    private func witnesses(at now: Date) -> [String: [URL: [Date]]] {
+        var result: [String: [URL: [Date]]] = [:]
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            guard let state = try? pair.store.load(), !state.witnesses.isEmpty else { continue }
+            let times = state.witnessTimes(at: now, rule: exchangeWatch.neighbours)
+            for (side, id) in pair.calendars { if let written = times[side] { result[id, default: [:]][pair.store.url] = written } }
+        }
+        return result
+    }
+
+    /// Out of those, the witnesses that other pairs keep for the watched calendars of this pair's
+    /// sides. Whichever pair made a copy: the pairs write into the same work calendar through the
+    /// same account. A copy in another calendar says nothing, and neither does one in a calendar
+    /// that is not watched.
+    private nonisolated static func witnesses(_ seen: [String: [URL: [Date]]], for calendars: [Side: String], of store: SyncStateStore,
+                                              watched: Set<String>) -> [Side: [Date]] {
+        var result: [Side: [Date]] = [:]
+        for (side, id) in calendars where watched.contains(id) {
+            let others = (seen[id] ?? [:]).filter { $0.key != store.url }.values.flatMap { $0 }
+            if !others.isEmpty { result[side] = others }
+        }
+        return result
+    }
+
+    /// How the new copies without the server's id stand. Reads the records and the calendar and
+    /// changes nothing. Nil if no calendar of the sync is watched.
+    public func neighbourReport() async -> SyncState.WaitingWithoutId? {
+        let watched = await watchedCalendarIds()
+        guard !watched.isEmpty else { return nil }
+        var open: [(store: SyncStateStore, calendars: [Side: String], state: SyncState)] = []
+        var ids: [String] = []
+        for pair in pairStores where FileManager.default.fileExists(atPath: pair.store.url.path) {
+            guard let state = try? pair.store.load(), state.hasWritesToSettle else { continue }
+            open.append((pair.store, pair.calendars, state))
+            for (side, id) in pair.calendars where watched.contains(id) {
+                ids += state.unconfirmedCopyIds(on: side) + state.copyIdsInDoubt(on: side)
+            }
+        }
+        var result = SyncState.WaitingWithoutId()
+        guard !ids.isEmpty else { return result }
+        let standing = await exchangeWatch.copies(ids)
+        let now = exchangeWatch.now()
+        let seen = witnesses(at: now)
+        for pair in open {
+            let sides = Set(pair.calendars.filter { watched.contains($0.value) }.keys)
+            let found = pair.state.waitingWithoutId(standing: { standing[$0.copyId] }, on: sides, now: now, rule: exchangeWatch.neighbours,
+                                                    otherWitnesses: Self.witnesses(seen, for: pair.calendars, of: pair.store, watched: watched))
+            result.waiting += found.waiting
+            result.withWitness += found.withWitness
+            result.ownProofOnly += found.ownProofOnly
+            result.asked += found.asked
+        }
+        return result
+    }
+
+    /// What the log says when copies without the server's id are taken as arrived.
+    public nonisolated static func neighbourMessage(_ count: Int) -> String {
+        (count == 1 ? "1 new copy shows no id from Exchange. A copy written after it, within a minute, did arrive there, so it counts as arrived too."
+                    : "\(count) new copies show no id from Exchange. For each, a copy written after it, within a minute, did arrive there, so they count as arrived too.")
+            + " Nothing was written."
+    }
+
+    /// How the log begins the line that names one such copy.
+    public nonisolated static let neighbourNote = "Counted as arrived without Exchange's id: the copy of"
 
     /// What the app says when copies show no sign of the server after their time.
     nonisolated static func doubtMessage(_ count: Int) -> String {
@@ -938,9 +1103,11 @@ public final class SyncCoordinator: ObservableObject {
         }
         isSyncing = true
         defer { finishRun() }
+        outageInWaitNoted = false
         do {
             var options = config.sync
-            options.dryRun = dryRun || config.sync.dryRun
+            // A start that only reports writes nothing, whatever it asks for; see `observesOnly`.
+            options.dryRun = dryRun || config.sync.dryRun || observesOnly
             if automatic {
                 options.createLimit = Self.automaticCreateLimit
                 options.writeBackLimit = Self.automaticWriteBackLimit
@@ -1018,6 +1185,12 @@ public final class SyncCoordinator: ObservableObject {
                         }
                     }
                 }
+            }
+            if gates.values.contains(where: { $0.outage.isRaised }) {
+                noteOutageInWait()
+                // Once more, for the copies written since it was noted: none of this sync becomes
+                // a witness.
+                noteOutOfReach()
             }
             if let waiting = exchange.hold(.preview) {
                 // A preview, which went ahead. It says first that a sync would wait.

@@ -57,6 +57,8 @@ struct CalSyncCLI {
             case "use": try await use(coordinator, Array(args.dropFirst()))
             case "sync":
                 let dry = args.contains("--dry-run")
+                // A dry run only reports, also beside the app.
+                await MainActor.run { coordinator.observesOnly = dry }
                 guard let report = await coordinator.syncNow(dryRun: dry) else {
                     let problems = await MainActor.run { coordinator.setupProblems }
                     print("Cannot sync: " + (problems.first ?? "not configured"))

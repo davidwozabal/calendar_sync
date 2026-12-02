@@ -15,6 +15,8 @@ enum DeletionNoticeTests {
         TestCase(name: "deletion notice: a notice the system refused is tried again", body: refusedIsRetried),
         TestCase(name: "deletion notice: an answer counts only for the question as it was shown", body: answerNeedsSameQuestion),
         TestCase(name: "deletion notice: the setting is on unless switched off, and survives a save", body: setting),
+        TestCase(name: "notifications: what macOS allows is said in the Sync tab and noted in the log", body: allowance),
+        TestCase(name: "notifications: a test says what became of it", body: testResults),
     ]
 
     private static let vienna = TimeZone(identifier: "Europe/Vienna")!
@@ -198,5 +200,65 @@ enum DeletionNoticeTests {
         let reread = try JSONDecoder.sync.decode(AppConfig.self, from: JSONEncoder.sync.encode(config))
         expect(!reread.notifyDeletions)
         expectEqual(reread, config)
+    }
+
+    static func allowance() async throws {
+        let unanswered = NoticeAllowance(permission: .notAsked)
+        let denied = NoticeAllowance(permission: .denied)
+        let banners = NoticeAllowance(permission: .allowed, style: .banner)
+        let alerts = NoticeAllowance(permission: .allowed, style: .alert)
+        let quiet = NoticeAllowance(permission: .allowed, style: .none)
+        let nowhere = NoticeAllowance(permission: .allowed, style: .none, inCenter: false, sound: false)
+        let all = [unanswered, denied, banners, alerts, quiet, nowhere]
+
+        // The state macOS was in on a Mac where the question was never answered: nothing is shown,
+        // and until now nothing said so. It is a warning, like a refusal.
+        expect(unanswered.advice.isWarning && unanswered.advice.text.contains("no answer yet"), unanswered.advice.text)
+        expect(denied.advice.isWarning && denied.advice.text.contains("does not let"), denied.advice.text)
+        // Allowed, and still nothing on the screen.
+        expect(quiet.advice.isWarning && quiet.advice.text.contains("only wait in Notification Center"), quiet.advice.text)
+        expect(nowhere.advice.isWarning && nowhere.advice.text.contains("on the screen or in Notification Center"), nowhere.advice.text)
+        // Shown: no warning, and it says how long macOS keeps a question on the screen.
+        expect(!banners.advice.isWarning && banners.advice.text.contains("for a few seconds") && banners.advice.text.contains("Persistent"), banners.advice.text)
+        expect(!alerts.advice.isWarning && alerts.advice.text.contains("until you answer"), alerts.advice.text)
+        // Wherever something is to be changed, the place is named as System Settings names it.
+        for one in all where one.advice.isWarning || one == banners {
+            expect(one.advice.text.contains("System Settings, Notifications, CalendarSync"), one.advice.text)
+        }
+
+        // The log: one line for each state, all different, all beginning alike, so that they can
+        // be picked out of a log that also holds event titles.
+        let lines = all.map(\.logLine)
+        expectEqual(Set(lines).count, all.count)
+        for line in lines { expect(line.hasPrefix(NoticeAllowance.logPrefix), line) }
+        expectEqual(banners.logLine, "Notifications: allowed, shown for a few seconds (alert style Temporary), kept in Notification Center, sound on")
+        expectEqual(nowhere.logLine, "Notifications: allowed, not shown on the screen, not kept in Notification Center, sound off")
+        expect(unanswered.logLine.contains("no answer yet") && denied.logLine.contains("does not let"))
+    }
+
+    static func testResults() async throws {
+        let banners = NoticeAllowance(permission: .allowed, style: .banner)
+        // Taken and listed: it worked as far as the app can tell. What the app cannot see is
+        // whether it was on the screen, and the two things that hide it are named.
+        let fine = banners.testResult(refusal: nil, listed: true)
+        expect(fine.hasPrefix("macOS took the test notification.") && fine.contains("Focus") && fine.contains("screen is shared") && fine.contains("waits in Notification Center"), fine)
+        // Not listed two seconds later, which also happens when it was clicked away at once. The
+        // text must not say that it waits where macOS does not list it, whatever the settings say.
+        let gone = NoticeAllowance(permission: .allowed, style: .banner, inCenter: false).testResult(refusal: nil, listed: false)
+        expect(gone.hasPrefix("macOS took the test notification.") && !gone.contains("waits in Notification Center"), gone)
+        let unlisted = banners.testResult(refusal: nil, listed: false)
+        expect(unlisted.contains("does not list it in Notification Center") && !unlisted.contains("waits in Notification Center"), unlisted)
+        expect(unlisted.contains("held it back") && unlisted.contains("System Settings, Notifications, CalendarSync") && unlisted.contains("Focus"), unlisted)
+        let quietUnlisted = NoticeAllowance(permission: .allowed, style: .none).testResult(refusal: nil, listed: false)
+        expect(quietUnlisted.contains("shows none on the screen") && !quietUnlisted.contains("waits in Notification Center"), quietUnlisted)
+        // macOS said no.
+        let refused = banners.testResult(refusal: "Notifications are not allowed for this application", listed: false)
+        expectEqual(refused, "macOS did not take the test notification: Notifications are not allowed for this application")
+        // Allowed and never on the screen.
+        let quiet = NoticeAllowance(permission: .allowed, style: .none).testResult(refusal: nil, listed: true)
+        expect(quiet.contains("shows none on the screen") && quiet.contains("It waits in Notification Center") && quiet.contains("Temporary or Persistent"), quiet)
+        // Not allowed: nothing was shown, and the text says what to do.
+        expect(NoticeAllowance(permission: .notAsked).testResult(refusal: nil, listed: false).contains("Answer the question from macOS"))
+        expectEqual(NoticeAllowance(permission: .denied).testResult(refusal: nil, listed: false), NoticeAllowance(permission: .denied).advice.text)
     }
 }

@@ -12,6 +12,7 @@ import CalendarSyncCore
 ///     open -n CalendarSync.app --args --dry-run <report>
 ///     open -n CalendarSync.app --args --exchange-check <report>
 ///     open -n CalendarSync.app --args --marks <report>
+///     open -n CalendarSync.app --args --notify-check <report>
 ///     open -n CalendarSync.app --args --snapshot <tab> <png> <report>
 ///     open -n CalendarSync.app --args --snapshot-demo <tab> <png> <report>
 ///
@@ -21,7 +22,9 @@ import CalendarSyncCore
 /// With access it goes by what Apple Calendar notes about the account, and it adds what the system
 /// log says where that can be read.
 /// `--marks` lists what Apple Calendar notes about the standing of the synced calendars and their
-/// events with their servers, which is read-only as well. `--snapshot` draws one Settings tab (calendars, privacy,
+/// events with their servers, which is read-only as well. `--notify-check` says what macOS allows the
+/// app to show as notifications and, where they are allowed already, shows one test notification for
+/// a few seconds; it never asks macOS for that permission or for calendar access. `--snapshot` draws one Settings tab (calendars, privacy,
 /// privacy-linked, sync or advanced) or the menu into a picture, which checks the layout on a Mac
 /// where the screen cannot be captured. `--snapshot-demo` does so with made-up calendars and settings
 /// in a temporary folder, and needs no access to the real ones; add `--no-checks` before the tab to
@@ -33,7 +36,8 @@ enum Diagnostics {
         func log(_ level: LogLevel, _ message: String) {}
     }
 
-    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--marks", "--snapshot", "--snapshot-demo"]
+    private static let modes = ["--survey", "--overlap", "--compare", "--live-test", "--mirror-test", "--dry-run", "--exchange-check", "--marks", "--notify-check",
+                                "--snapshot", "--snapshot-demo"]
 
     /// Whether macOS reaches Exchange, the way the app looks before a sync: by what Apple Calendar
     /// notes about the account; see `ExchangeWatch`. That needs calendar access, which this check
@@ -239,6 +243,9 @@ enum Diagnostics {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(where: { modes.contains($0) }) else { return false }
         let mode = args[i]
+        // Started to report. The app proper may be running beside this one, so the records are
+        // read here and never written.
+        coordinator.observesOnly = true
         let rest = Array(args[(i + 1)...]).filter { $0 != "--no-checks" && $0 != "--waiting" }
         guard let path = rest.last else { NSApp.terminate(nil); return true }
         let url = URL(fileURLWithPath: path)
@@ -260,6 +267,11 @@ enum Diagnostics {
             // Looks at the accounts, and must not bring up the access prompt either.
             if mode == "--exchange-check" {
                 await exchangeCheck(coordinator: coordinator, write: write)
+                return
+            }
+            // Reads what macOS allows the app to show. No calendar is touched and nothing is asked.
+            if mode == "--notify-check" {
+                await DeletionNotifier.check(write: write)
                 return
             }
             let granted = EventKitStore.access == .granted ? true : await coordinator.requestAppleCalendarAccess()
@@ -336,6 +348,10 @@ enum Diagnostics {
                 case .unknown(let reason, _): write("exchange: could not tell, \(reason), a sync would wait")
                 }
                 write("exchange: copies not confirmed as sent=\(coordinator.unconfirmedCopies) waiting for your check=\(coordinator.copyChecks.count) copies to make again=\(coordinator.copiesToRemake)")
+                // The new copies that show no id from the server, and what stands on record for them.
+                if let found = await coordinator.neighbourReport() {
+                    write("exchange: new copies waiting without the server's id=\(found.waiting), of them with a copy written after them within a minute seen at the server=\(found.withWitness), settled only by their own id or your answer=\(found.ownProofOnly); asked about for showing no id=\(found.asked)")
+                }
                 write("listed: work=\(r.listedA) others=\(r.listedB)")
                 write("would create=\(r.created) makeAgain=\(r.remade) update=\(r.updated) writeBack=\(r.backPropagated) delete=\(r.deleted) relink=\(r.orphansAdopted) removeOrphans=\(r.orphansDeleted) conflicts=\(r.conflicts) alreadyOnBoth=\(r.alreadyOnBoth) skipped=\(r.skipped) unchanged=\(r.unchanged) waitingForCheck=\(r.awaitingCheck) newlyAsked=\(r.checksAdded)")
                 write("deletions: original deleted=\(config.sync.originDeletionPolicy.rawValue) copy deleted=\(config.sync.copyDeletionPolicy.rawValue)")
